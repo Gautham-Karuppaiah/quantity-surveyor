@@ -2058,8 +2058,8 @@ class MainWindow(QMainWindow):
         controller.task_finished.connect(self._drain_import_queue)
 
         view_menu = self.menuBar().addMenu("View")
-        view_menu.addAction(self.legend_panel.toggleViewAction())
-        view_menu.addAction(self.zone_counts_panel.toggleViewAction())
+        for dock in self.findChildren(QDockWidget):
+            view_menu.addAction(dock.toggleViewAction())
 
         self._toolbar = QToolBar()
         self.addToolBar(self._toolbar)
