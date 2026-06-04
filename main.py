@@ -76,7 +76,7 @@ from PyQt6.QtCore import (
 
 os.environ["QT_QPA_PLATFORMTHEME"] = "xdgdesktopportal"
 
-DPI = 300
+DPI = 500
 WHITE_THRESHOLD = 240
 
 
@@ -484,6 +484,8 @@ class RemoveLegendEntry(Task):
         self._entry = entry
 
     def execute(self, project, session):
+        for marker in list(self._entry.markers):
+            marker.page.markers.remove(marker)
         session.delete(self._entry)
         session.flush()
         project.legend_entries.remove(self._entry)
