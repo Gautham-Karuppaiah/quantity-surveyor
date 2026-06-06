@@ -820,7 +820,7 @@ def start_legend_select(controller):
             )
         controller.set_tool(None)
 
-    controller.set_tool(RectGesture(on_complete=on_complete))
+    controller.set_tool(RectGesture(on_complete=on_complete), name="legend_select")
 
 
 def _entry_color(legend_entry_id: int) -> QColor:
@@ -973,7 +973,9 @@ def start_draw_zone_polygon(controller, parent):
             controller.dispatch(AddZone(page, name, points))
         controller.set_tool(None)
 
-    controller.set_tool(PolygonGesture(on_complete=on_complete))
+    controller.set_tool(
+        PolygonGesture(on_complete=on_complete), name="draw_zone_polygon"
+    )
 
 
 def start_draw_zone_rect(controller, parent):
@@ -992,7 +994,7 @@ def start_draw_zone_rect(controller, parent):
             controller.dispatch(AddZone(page, name, points))
         controller.set_tool(None)
 
-    controller.set_tool(RectGesture(on_complete=on_complete))
+    controller.set_tool(RectGesture(on_complete=on_complete), name="draw_zone_rect")
 
 
 def start_delete_zone(controller):
@@ -1007,7 +1009,7 @@ def start_delete_zone(controller):
         if zone:
             controller.dispatch(DeleteZone(zone, page))
 
-    controller.set_tool(PointGesture(on_click))
+    controller.set_tool(PointGesture(on_click), name="delete_zone")
 
 
 class TaskWorker(QObject):
@@ -1319,7 +1321,7 @@ def start_add_marker(controller):
         y = round(pos.y() - th / 2)
         controller.dispatch(AddMarker(entry, page, x, y, tw, th))
 
-    controller.set_tool(PointGesture(on_click))
+    controller.set_tool(PointGesture(on_click), name="add_marker")
 
 
 def start_delete_marker(controller):
@@ -1334,7 +1336,7 @@ def start_delete_marker(controller):
         if marker:
             controller.dispatch(DeleteMarker(marker, page))
 
-    controller.set_tool(PointGesture(on_click))
+    controller.set_tool(PointGesture(on_click), name="delete_marker")
 
 
 def start_set_symbol(controller):
@@ -1346,7 +1348,7 @@ def start_set_symbol(controller):
         if not crop.isNull():
             controller.dispatch(SetLegendSample(entry, qpixmap_to_bgr(crop)))
 
-    controller.set_tool(RectGesture(on_complete=on_complete))
+    controller.set_tool(RectGesture(on_complete=on_complete), name="set_symbol")
 
 
 def start_add_legend_entry(controller, parent):
@@ -1362,13 +1364,14 @@ def start_add_legend_entry(controller, parent):
             )
         controller.set_tool(None)
 
-    controller.set_tool(RectGesture(on_complete=on_complete))
+    controller.set_tool(RectGesture(on_complete=on_complete), name="add_legend_entry")
 
 
 class AppController(QObject):
     task_started = pyqtSignal(str)
     task_finished = pyqtSignal()
     task_progress = pyqtSignal(int, int)
+    tool_changed = pyqtSignal(object)
 
     def __init__(self, project: Project, session: Session | None = None):
         super().__init__()
@@ -1378,6 +1381,7 @@ class AppController(QObject):
         self._canvas = None
         self._thread: QThread | None = None
         self._worker: QObject | None = None
+        self._active_tool_name: str | None = None
         project.active_drawing_changed.connect(self._on_active_drawing_changed)
 
     @property
@@ -1395,8 +1399,14 @@ class AppController(QObject):
         self._session = session
         self._engine = engine
 
-    def set_tool(self, tool):
+    @property
+    def active_tool_name(self) -> str | None:
+        return self._active_tool_name
+
+    def set_tool(self, tool, name=None):
         self._canvas.set_tool(tool)
+        self._active_tool_name = name
+        self.tool_changed.emit(name)
 
     def dispatch(self, task: Task):
         if isinstance(task, Command):
