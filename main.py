@@ -48,6 +48,8 @@ from PyQt6.QtWidgets import (
     QMessageBox,
     QProgressBar,
     QInputDialog,
+    QFrame,
+    QDialog,
 )
 from PyQt6.QtGui import (
     QAction,
@@ -2069,6 +2071,51 @@ class LandingWindow(QMainWindow):
         self.close()
 
 
+class BusyDialog(QDialog):
+    def __init__(self, parent: QWidget):
+        super().__init__(parent)
+        self.setWindowModality(Qt.WindowModality.ApplicationModal)
+        self.setWindowFlags(Qt.WindowType.Dialog | Qt.WindowType.FramelessWindowHint)
+        self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground)
+
+        card = QFrame(self)
+        card.setObjectName("busyCard")
+        self._label = QLabel("Working…", card)
+        self._label.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self._progress = QProgressBar(card)
+        self._progress.setFixedWidth(260)
+        self._progress.setTextVisible(False)
+
+        card_layout = QVBoxLayout(card)
+        card_layout.setContentsMargins(28, 24, 28, 24)
+        card_layout.setSpacing(16)
+        card_layout.addWidget(self._label)
+        card_layout.addWidget(self._progress)
+
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(0, 0, 0, 0)
+        layout.addWidget(card)
+
+        self.setStyleSheet(
+            "#busyCard { background: palette(window); border-radius: 12px; }"
+        )
+
+    def start(self, label: str):
+        self._label.setText(label)
+        self._progress.setRange(0, 0)
+        self.show()
+
+    def set_progress(self, current: int, total: int):
+        self._progress.setRange(0, total)
+        self._progress.setValue(current)
+
+    def stop(self):
+        self.hide()
+
+    def reject(self):
+        pass
+
+
 class MainWindow(QMainWindow):
     def __init__(self, controller: "AppController", project_path: str):
         super().__init__()
@@ -2106,10 +2153,7 @@ class MainWindow(QMainWindow):
         )
         self.viewer.escape_pressed.connect(self._controller.cancel_tool)
 
-        self._progress_bar = QProgressBar()
-        self._progress_bar.setFixedWidth(200)
-        self._progress_bar.hide()
-        self.statusBar().addPermanentWidget(self._progress_bar)
+        self._busy_dialog = BusyDialog(self)
         controller.task_started.connect(self._on_task_started)
         controller.task_finished.connect(self._on_task_finished)
         controller.task_progress.connect(self._on_task_progress)
@@ -2125,32 +2169,39 @@ class MainWindow(QMainWindow):
         self.addToolBar(self._toolbar)
 
         import_action = QAction("Import Drawing", self)
+        import_action.setShortcut("Ctrl+I")
         import_action.triggered.connect(self._import_drawing)
         self._toolbar.addAction(import_action)
 
         legend_action = QAction("Load Legend", self)
+        legend_action.setShortcut("L")
         legend_action.triggered.connect(lambda: start_legend_select(self._controller))
         self._toolbar.addAction(legend_action)
 
         add_entry_action = QAction("Add Entry", self)
+        add_entry_action.setShortcut("E")
         add_entry_action.triggered.connect(
             lambda: start_add_legend_entry(self._controller, self)
         )
         self._toolbar.addAction(add_entry_action)
 
         set_symbol_action = QAction("Set Symbol", self)
+        set_symbol_action.setShortcut("S")
         set_symbol_action.triggered.connect(self._set_symbol)
         self._toolbar.addAction(set_symbol_action)
 
         count_action = QAction("Count", self)
+        count_action.setShortcut("C")
         count_action.triggered.connect(self._dispatch_count)
         self._toolbar.addAction(count_action)
 
         add_marker_action = QAction("Add Marker", self)
+        add_marker_action.setShortcut("M")
         add_marker_action.triggered.connect(self._add_marker_mode)
         self._toolbar.addAction(add_marker_action)
 
         delete_marker_action = QAction("Delete Marker", self)
+        delete_marker_action.setShortcut("D")
         delete_marker_action.triggered.connect(
             lambda: start_delete_marker(self._controller)
         )
@@ -2159,24 +2210,28 @@ class MainWindow(QMainWindow):
         self._toolbar.addSeparator()
 
         export_action = QAction("Export", self)
+        export_action.setShortcut("Ctrl+E")
         export_action.triggered.connect(self._export)
         self._toolbar.addAction(export_action)
 
         self._toolbar.addSeparator()
 
         draw_zone_poly_action = QAction("Draw Zone (Polygon)", self)
+        draw_zone_poly_action.setShortcut("Shift+Z")
         draw_zone_poly_action.triggered.connect(
             lambda: start_draw_zone_polygon(self._controller, self)
         )
         self._toolbar.addAction(draw_zone_poly_action)
 
         draw_zone_rect_action = QAction("Draw Zone (Rect)", self)
+        draw_zone_rect_action.setShortcut("Z")
         draw_zone_rect_action.triggered.connect(
             lambda: start_draw_zone_rect(self._controller, self)
         )
         self._toolbar.addAction(draw_zone_rect_action)
 
         delete_zone_action = QAction("Delete Zone", self)
+        delete_zone_action.setShortcut("Shift+D")
         delete_zone_action.triggered.connect(
             lambda: start_delete_zone(self._controller)
         )
@@ -2193,19 +2248,15 @@ class MainWindow(QMainWindow):
         self.addAction(redo_action)
 
     def _on_task_started(self, label: str):
-        self.statusBar().showMessage(label)
-        self._progress_bar.setValue(0)
-        self._progress_bar.show()
-        self._toolbar.setEnabled(False)
+        self.setWindowOpacity(0.7)
+        self._busy_dialog.start(label)
 
     def _on_task_progress(self, current: int, total: int):
-        self._progress_bar.setRange(0, total)
-        self._progress_bar.setValue(current)
+        self._busy_dialog.set_progress(current, total)
 
     def _on_task_finished(self):
-        self.statusBar().clearMessage()
-        self._progress_bar.hide()
-        self._toolbar.setEnabled(True)
+        self._busy_dialog.stop()
+        self.setWindowOpacity(1.0)
 
     def _on_active_page_changed(self):
         page = self._project.active_page
