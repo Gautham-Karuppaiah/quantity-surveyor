@@ -50,6 +50,8 @@ from PyQt6.QtWidgets import (
     QInputDialog,
     QFrame,
     QDialog,
+    QListWidget,
+    QListWidgetItem,
 )
 from PyQt6.QtGui import (
     QAction,
@@ -62,6 +64,7 @@ from PyQt6.QtGui import (
     QImageReader,
     QPolygonF,
     QPainterPath,
+    QCursor,
 )
 from PyQt6.QtCore import (
     Qt,
@@ -74,6 +77,7 @@ from PyQt6.QtCore import (
     pyqtSignal,
     QThread,
     QTimer,
+    QEvent,
 )
 
 os.environ["QT_QPA_PLATFORMTHEME"] = "xdgdesktopportal"
@@ -1960,6 +1964,93 @@ class LegendPanel(QDockWidget):
             self._controller.dispatch(RenameLegendEntry(obj, label.strip()))
 
 
+class LegendSwitcher(QWidget):
+    ICON_SIZE = 56
+    WIDTH = 340
+    MAX_ROWS = 8
+
+    def __init__(self, controller: "AppController"):
+        super().__init__(None, Qt.WindowType.Popup)
+        self._controller = controller
+        self._project = controller.project
+
+        self._list = QListWidget(self)
+        self._list.setIconSize(QSize(self.ICON_SIZE, self.ICON_SIZE))
+        self._list.setUniformItemSizes(True)
+        self._list.itemClicked.connect(self._accept_item)
+        self._list.installEventFilter(self)
+
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(0, 0, 0, 0)
+        layout.addWidget(self._list)
+
+    def _marker_counts(self):
+        page = self._project.active_page
+        counts = {}
+        if page:
+            for m in page.markers:
+                counts[m.legend_entry_id] = counts.get(m.legend_entry_id, 0) + 1
+        return counts
+
+    def popup(self):
+        entries = self._project.legend_entries
+        if not entries:
+            return
+        counts = self._marker_counts()
+        self._list.clear()
+        for entry in entries:
+            item = QListWidgetItem(f"{entry.label}  ({counts.get(entry.id, 0)})")
+            if entry.pixmap:
+                item.setIcon(QIcon(entry.pixmap))
+            item.setData(Qt.ItemDataRole.UserRole, entry)
+            self._list.addItem(item)
+        self._list.setCurrentRow(0)
+
+        row_h = self.ICON_SIZE + 8
+        visible = min(self._list.count(), self.MAX_ROWS)
+        self._list.setFixedHeight(row_h * visible + 4)
+        self.setFixedWidth(self.WIDTH)
+        self.adjustSize()
+
+        pos = QCursor.pos()
+        screen = QApplication.screenAt(pos) or QApplication.primaryScreen()
+        geo = screen.availableGeometry()
+        x = min(pos.x(), geo.right() - self.width())
+        y = min(pos.y(), geo.bottom() - self.height())
+        self.move(max(geo.left(), x), max(geo.top(), y))
+        self.show()
+        self._list.setFocus()
+
+    def eventFilter(self, obj, event):
+        if obj is self._list and event.type() == QEvent.Type.KeyPress:
+            key = event.key()
+            if key in (Qt.Key.Key_Return, Qt.Key.Key_Enter):
+                item = self._list.currentItem()
+                if item:
+                    self._accept_item(item)
+                return True
+            if key == Qt.Key.Key_Escape:
+                self.close()
+                return True
+        if obj is self._list and event.type() == QEvent.Type.Wheel:
+            count = self._list.count()
+            if count:
+                row = self._list.currentRow()
+                if event.angleDelta().y() < 0:
+                    self._list.setCurrentRow(min(row + 1, count - 1))
+                else:
+                    self._list.setCurrentRow(max(row - 1, 0))
+            return True
+        return super().eventFilter(obj, event)
+
+    def _accept_item(self, item):
+        entry = item.data(Qt.ItemDataRole.UserRole)
+        self.close()
+        if entry is not None:
+            self._project.active_legend_entry = entry
+            start_add_marker(self._controller)
+
+
 def _zone_counts(page, entries: list) -> dict:
     if not page or not page.zones or not page.markers:
         return {}
@@ -2154,6 +2245,7 @@ class MainWindow(QMainWindow):
         self.viewer.escape_pressed.connect(self._controller.cancel_tool)
 
         self._busy_dialog = BusyDialog(self)
+        self._switcher = LegendSwitcher(controller)
         controller.task_started.connect(self._on_task_started)
         controller.task_finished.connect(self._on_task_finished)
         controller.task_progress.connect(self._on_task_progress)
@@ -2246,6 +2338,14 @@ class MainWindow(QMainWindow):
         redo_action.setShortcut("Ctrl+Y")
         redo_action.triggered.connect(self._controller.redo)
         self.addAction(redo_action)
+
+        switch_action = QAction("Select Legend", self)
+        switch_action.setShortcut("Q")
+        switch_action.triggered.connect(self._open_switcher)
+        self.addAction(switch_action)
+
+    def _open_switcher(self):
+        self._switcher.popup()
 
     def _on_task_started(self, label: str):
         self.setWindowOpacity(0.7)
