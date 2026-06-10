@@ -490,8 +490,11 @@ class RemoveLegendEntry(Task):
         self._entry = entry
         self._row = -1
 
-    def execute(self, project, session):
+    def pre_notify(self, project):
         self._row = project.legend_entries.index(self._entry)
+        project.notify_legend_entry_about_to_be_removed(self._row)
+
+    def execute(self, project, session):
         for marker in list(self._entry.markers):
             marker.page.markers.remove(marker)
         session.delete(self._entry)
@@ -499,7 +502,7 @@ class RemoveLegendEntry(Task):
         project.legend_entries.remove(self._entry)
 
     def notify(self, project):
-        project.notify_legend_entry_removed(self._row)
+        project.notify_legend_entry_removed()
         project.notify_markers_changed()
 
 
@@ -509,15 +512,18 @@ class RemoveSample(Task):
         self._sample = sample
         self._row = -1
 
-    def execute(self, project, session):
+    def pre_notify(self, project):
         self._row = self._entry.samples.index(self._sample)
+        project.notify_legend_sample_about_to_be_removed(self._entry, self._row)
+
+    def execute(self, project, session):
         self._entry.samples.remove(self._sample)
         session.delete(self._sample)
         session.flush()
         self._entry.dirty = True
 
     def notify(self, project):
-        project.notify_legend_sample_removed(self._entry, self._row)
+        project.notify_legend_sample_removed()
 
 
 class RenameLegendEntry(Task):
@@ -725,9 +731,11 @@ class Project(QObject):
     legend_entries_changed = pyqtSignal()
     legend_reset = pyqtSignal()
     legend_entry_inserted = pyqtSignal(int)
-    legend_entry_removed = pyqtSignal(int)
+    legend_entry_about_to_be_removed = pyqtSignal(int)
+    legend_entry_removed = pyqtSignal()
     legend_sample_inserted = pyqtSignal(object, int)
-    legend_sample_removed = pyqtSignal(object, int)
+    legend_sample_about_to_be_removed = pyqtSignal(object, int)
+    legend_sample_removed = pyqtSignal()
     legend_entry_renamed = pyqtSignal(object)
     active_page_changed = pyqtSignal()
     active_drawing_changed = pyqtSignal()
@@ -787,16 +795,22 @@ class Project(QObject):
         self.legend_entry_inserted.emit(row)
         self.legend_entries_changed.emit()
 
-    def notify_legend_entry_removed(self, row: int):
-        self.legend_entry_removed.emit(row)
+    def notify_legend_entry_about_to_be_removed(self, row: int):
+        self.legend_entry_about_to_be_removed.emit(row)
+
+    def notify_legend_entry_removed(self):
+        self.legend_entry_removed.emit()
         self.legend_entries_changed.emit()
 
     def notify_legend_sample_inserted(self, entry: "LegendEntry", row: int):
         self.legend_sample_inserted.emit(entry, row)
         self.legend_entries_changed.emit()
 
-    def notify_legend_sample_removed(self, entry: "LegendEntry", row: int):
-        self.legend_sample_removed.emit(entry, row)
+    def notify_legend_sample_about_to_be_removed(self, entry: "LegendEntry", row: int):
+        self.legend_sample_about_to_be_removed.emit(entry, row)
+
+    def notify_legend_sample_removed(self):
+        self.legend_sample_removed.emit()
         self.legend_entries_changed.emit()
 
     def notify_legend_entry_renamed(self, entry: "LegendEntry"):
@@ -1446,6 +1460,8 @@ class AppController(QObject):
         self.tool_changed.emit(name)
 
     def dispatch(self, task: Task):
+        if hasattr(task, "pre_notify"):
+            task.pre_notify(self._project)
         if isinstance(task, Command):
             page = self._project.active_page
             task.execute(self._project, self._session)
@@ -1787,8 +1803,14 @@ class LegendModel(QAbstractItemModel):
         self._project = project
         project.legend_reset.connect(self._on_reset)
         project.legend_entry_inserted.connect(self._on_entry_inserted)
+        project.legend_entry_about_to_be_removed.connect(
+            self._on_entry_about_to_be_removed
+        )
         project.legend_entry_removed.connect(self._on_entry_removed)
         project.legend_sample_inserted.connect(self._on_sample_inserted)
+        project.legend_sample_about_to_be_removed.connect(
+            self._on_sample_about_to_be_removed
+        )
         project.legend_sample_removed.connect(self._on_sample_removed)
         project.legend_entry_renamed.connect(self._on_entry_renamed)
         project.markers_changed.connect(self._on_markers_changed)
@@ -1802,8 +1824,10 @@ class LegendModel(QAbstractItemModel):
         self.beginInsertRows(QModelIndex(), row, row)
         self.endInsertRows()
 
-    def _on_entry_removed(self, row):
+    def _on_entry_about_to_be_removed(self, row):
         self.beginRemoveRows(QModelIndex(), row, row)
+
+    def _on_entry_removed(self):
         self.endRemoveRows()
 
     def _on_sample_inserted(self, entry, row):
@@ -1811,9 +1835,11 @@ class LegendModel(QAbstractItemModel):
         self.beginInsertRows(parent, row, row)
         self.endInsertRows()
 
-    def _on_sample_removed(self, entry, row):
+    def _on_sample_about_to_be_removed(self, entry, row):
         parent = self.index(self._project.legend_entries.index(entry), 0)
         self.beginRemoveRows(parent, row, row)
+
+    def _on_sample_removed(self):
         self.endRemoveRows()
 
     def _on_entry_renamed(self, entry):
