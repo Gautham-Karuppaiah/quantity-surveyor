@@ -2355,6 +2355,11 @@ class MainWindow(QMainWindow):
         )
         self._toolbar.addAction(delete_zone_action)
 
+        for action in self._toolbar.actions():
+            shortcut = action.shortcut().toString()
+            if shortcut:
+                action.setToolTip(f"{action.text()} ({shortcut})")
+
         undo_action = QAction("Undo", self)
         undo_action.setShortcut("Ctrl+Z")
         undo_action.triggered.connect(self._controller.undo)
