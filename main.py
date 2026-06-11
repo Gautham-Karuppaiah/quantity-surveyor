@@ -1830,6 +1830,8 @@ class PDFViewer(QGraphicsView):
 
     def wheelEvent(self, event):
         self.zoom(event.angleDelta().y())
+        if self._preview_item is not None:
+            self._move_cursor_preview(self.mapToScene(event.position().toPoint()))
 
 
 class DrawingsPanel(QDockWidget):
