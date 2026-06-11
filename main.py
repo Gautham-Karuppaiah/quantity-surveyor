@@ -1553,6 +1553,8 @@ class PDFViewer(QGraphicsView):
         self._raw_pixmap: QPixmap | None = None
         self._rect_item: QGraphicsRectItem | None = None
         self._overlay_items: list[QGraphicsRectItem] = []
+        self._markers: list = []
+        self._focus_entry_id: int | None = None
         self._zone_items: list = []
         self._poly_preview_items: list = []
         self._pan_origin = None
@@ -1596,17 +1598,34 @@ class PDFViewer(QGraphicsView):
         self.fitInView(self._page_item, Qt.AspectRatioMode.KeepAspectRatio)
 
     def set_markers(self, markers: list):
+        self._markers = markers
+        self._draw_markers()
+
+    def set_focus_entry(self, entry_id: int | None):
+        self._focus_entry_id = entry_id
+        self._draw_markers()
+
+    def _marker_style(self, marker):
+        if (
+            self._focus_entry_id is None
+            or marker.legend_entry_id == self._focus_entry_id
+        ):
+            return _entry_color(marker.legend_entry_id), 1.0
+        return QColor(150, 150, 150), 0.35
+
+    def _draw_markers(self):
         for item in self._overlay_items:
             self._scene.removeItem(item)
         self._overlay_items = []
-        for marker in markers:
-            color = _entry_color(marker.legend_entry_id)
+        for marker in self._markers:
+            color, opacity = self._marker_style(marker)
             pen = QPen(color)
             pen.setWidth(3)
             pen.setCosmetic(True)
             item = QGraphicsRectItem(QRectF(marker.x, marker.y, marker.w, marker.h))
             item.setPen(pen)
             item.setBrush(QBrush(Qt.BrushStyle.NoBrush))
+            item.setOpacity(opacity)
             item.setData(0, marker.id)
             self._scene.addItem(item)
             self._overlay_items.append(item)
@@ -2337,6 +2356,7 @@ class MainWindow(QMainWindow):
         self.viewer.escape_pressed.connect(self._controller.cancel_tool)
         self._controller.tool_changed.connect(self._update_marker_preview)
         self._project.active_legend_entry_changed.connect(self._update_marker_preview)
+        self._project.active_legend_entry_changed.connect(self._update_focus)
 
         self._busy_dialog = BusyDialog(self)
         self._switcher = LegendSwitcher(controller)
@@ -2423,6 +2443,14 @@ class MainWindow(QMainWindow):
         )
         self._toolbar.addAction(delete_zone_action)
 
+        self._toolbar.addSeparator()
+
+        self._focus_action = QAction("Focus", self)
+        self._focus_action.setCheckable(True)
+        self._focus_action.setShortcut("F")
+        self._focus_action.toggled.connect(self._update_focus)
+        self._toolbar.addAction(self._focus_action)
+
         for action in self._toolbar.actions():
             shortcut = action.shortcut().toString()
             if shortcut:
@@ -2445,6 +2473,13 @@ class MainWindow(QMainWindow):
 
     def _open_switcher(self):
         self._switcher.popup()
+
+    def _update_focus(self, *args):
+        if self._focus_action.isChecked():
+            entry = self._project.active_legend_entry
+            self.viewer.set_focus_entry(entry.id if entry else None)
+        else:
+            self.viewer.set_focus_entry(None)
 
     def _update_marker_preview(self, *args):
         name = self._controller.active_tool_name
