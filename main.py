@@ -1937,6 +1937,7 @@ class LegendPanel(QDockWidget):
         self._tree.setFont(font)
         self._tree.setModel(self._model)
         self._tree.selectionModel().currentChanged.connect(self._on_selection_changed)
+        self._project.active_legend_entry_changed.connect(self._sync_selection)
 
         self._remove_btn = QPushButton("Remove")
         self._rename_btn = QPushButton("Rename")
@@ -1972,6 +1973,13 @@ class LegendPanel(QDockWidget):
 
     def _on_selection_changed(self):
         self._project.active_legend_entry = self.selected_entry()
+
+    def _sync_selection(self):
+        entry = self._project.active_legend_entry
+        if entry is None or entry is self.selected_entry():
+            return
+        row = self._project.legend_entries.index(entry)
+        self._tree.setCurrentIndex(self._model.index(row, 0))
 
     def _on_remove(self):
         obj = self._selected_obj()
@@ -2074,7 +2082,6 @@ class LegendSwitcher(QWidget):
         self.close()
         if entry is not None:
             self._project.active_legend_entry = entry
-            start_add_marker(self._controller)
 
 
 def _zone_counts(page, entries: list) -> dict:
