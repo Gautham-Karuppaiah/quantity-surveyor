@@ -313,6 +313,12 @@ def bgr_to_qpixmap(arr: np.ndarray) -> QPixmap:
     return QPixmap.fromImage(qimg)
 
 
+def thicken_lines(pixmap: QPixmap) -> QPixmap:
+    arr = qpixmap_to_bgr(pixmap)
+    arr = cv2.erode(arr, np.ones((2, 2), np.uint8))
+    return bgr_to_qpixmap(arr)
+
+
 def render_page_bytes(doc: fitz.Document, page_index: int) -> bytes:
     page = doc[page_index]
     mat = fitz.Matrix(DPI / 72, DPI / 72)
@@ -1544,6 +1550,7 @@ class PDFViewer(QGraphicsView):
         self.setScene(self._scene)
         self.setDragMode(QGraphicsView.DragMode.ScrollHandDrag)
         self._page_item: QGraphicsPixmapItem | None = None
+        self._raw_pixmap: QPixmap | None = None
         self._rect_item: QGraphicsRectItem | None = None
         self._overlay_items: list[QGraphicsRectItem] = []
         self._zone_items: list = []
@@ -1583,7 +1590,8 @@ class PDFViewer(QGraphicsView):
         self._poly_preview_items = []
         self._preview_item = None
         self._preview_badge = False
-        self._page_item = QGraphicsPixmapItem(pixmap)
+        self._raw_pixmap = pixmap
+        self._page_item = QGraphicsPixmapItem(thicken_lines(pixmap))
         self._scene.addItem(self._page_item)
         self.fitInView(self._page_item, Qt.AspectRatioMode.KeepAspectRatio)
 
@@ -1674,9 +1682,9 @@ class PDFViewer(QGraphicsView):
         return None
 
     def crop(self, rect: QRectF) -> QPixmap:
-        if self._page_item is None:
+        if self._raw_pixmap is None:
             return QPixmap()
-        return self._page_item.pixmap().copy(rect.toRect())
+        return self._raw_pixmap.copy(rect.toRect())
 
     def show_rect_preview(self, rect: QRectF):
         if self._rect_item is None:
