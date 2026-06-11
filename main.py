@@ -1550,6 +1550,10 @@ class PDFViewer(QGraphicsView):
         self._poly_preview_items: list = []
         self._pan_origin = None
         self._active_tool = None
+        self._preview_item: QGraphicsPixmapItem | None = None
+        self._preview_badge = False
+        self.setMouseTracking(True)
+        self.viewport().setMouseTracking(True)
 
     def set_tool(self, tool):
         if self._active_tool:
@@ -1577,6 +1581,8 @@ class PDFViewer(QGraphicsView):
         self._overlay_items = []
         self._zone_items = []
         self._poly_preview_items = []
+        self._preview_item = None
+        self._preview_badge = False
         self._page_item = QGraphicsPixmapItem(pixmap)
         self._scene.addItem(self._page_item)
         self.fitInView(self._page_item, Qt.AspectRatioMode.KeepAspectRatio)
@@ -1688,6 +1694,49 @@ class PDFViewer(QGraphicsView):
             self._scene.removeItem(self._rect_item)
             self._rect_item = None
 
+    def set_cursor_preview(self, pixmap: QPixmap | None, badge: bool = False):
+        self.clear_cursor_preview()
+        if pixmap is None or pixmap.isNull():
+            return
+        if badge:
+            pixmap = pixmap.scaled(
+                56,
+                56,
+                Qt.AspectRatioMode.KeepAspectRatio,
+                Qt.TransformationMode.SmoothTransformation,
+            )
+        item = QGraphicsPixmapItem(pixmap)
+        item.setZValue(1000)
+        item.setAcceptedMouseButtons(Qt.MouseButton.NoButton)
+        if badge:
+            item.setFlag(
+                QGraphicsPixmapItem.GraphicsItemFlag.ItemIgnoresTransformations, True
+            )
+            item.setOffset(16, 16)
+            item.setOpacity(0.9)
+        else:
+            item.setOpacity(0.5)
+        self._scene.addItem(item)
+        self._preview_item = item
+        self._preview_badge = badge
+        self._move_cursor_preview(self.mapToScene(self.mapFromGlobal(QCursor.pos())))
+
+    def clear_cursor_preview(self):
+        if self._preview_item is not None:
+            self._scene.removeItem(self._preview_item)
+            self._preview_item = None
+
+    def _move_cursor_preview(self, scene_pos: QPointF):
+        if self._preview_item is None:
+            return
+        if self._preview_badge:
+            self._preview_item.setPos(scene_pos)
+            return
+        pm = self._preview_item.pixmap()
+        self._preview_item.setPos(
+            scene_pos.x() - pm.width() / 2, scene_pos.y() - pm.height() / 2
+        )
+
     def zoom(self, delta: int):
         factor = 1.15 if delta > 0 else 1 / 1.15
         self.scale(factor, factor)
@@ -1732,6 +1781,8 @@ class PDFViewer(QGraphicsView):
             return
         if self._active_tool:
             self._active_tool.on_move(self.mapToScene(event.pos()))
+        if self._preview_item is not None:
+            self._move_cursor_preview(self.mapToScene(event.pos()))
         super().mouseMoveEvent(event)
 
     def mouseReleaseEvent(self, event):
@@ -2276,6 +2327,8 @@ class MainWindow(QMainWindow):
             )
         )
         self.viewer.escape_pressed.connect(self._controller.cancel_tool)
+        self._controller.tool_changed.connect(self._update_marker_preview)
+        self._project.active_legend_entry_changed.connect(self._update_marker_preview)
 
         self._busy_dialog = BusyDialog(self)
         self._switcher = LegendSwitcher(controller)
@@ -2385,6 +2438,30 @@ class MainWindow(QMainWindow):
     def _open_switcher(self):
         self._switcher.popup()
 
+    def _update_marker_preview(self, *args):
+        name = self._controller.active_tool_name
+        if name == "add_marker":
+            self.viewer.set_cursor_preview(self._marker_preview_pixmap())
+        elif name == "set_symbol":
+            self.viewer.set_cursor_preview(self._entry_badge_pixmap(), badge=True)
+        else:
+            self.viewer.clear_cursor_preview()
+
+    def _entry_badge_pixmap(self) -> QPixmap | None:
+        entry = self._project.active_legend_entry
+        if entry is None or entry.image is None:
+            return None
+        return bgr_to_qpixmap(entry.image)
+
+    def _marker_preview_pixmap(self) -> QPixmap | None:
+        entry = self._project.active_legend_entry
+        if entry is None:
+            return None
+        img = entry.samples[0].image if entry.samples else entry.image
+        if img is None:
+            return None
+        return bgr_to_qpixmap(img)
+
     def _on_task_started(self, label: str):
         self.setWindowOpacity(0.7)
         self._busy_dialog.start(label)
@@ -2400,6 +2477,7 @@ class MainWindow(QMainWindow):
         page = self._project.active_page
         if page:
             self.viewer.show_page(page)
+        self._update_marker_preview()
 
     def _dispatch_count(self):
         page = self._project.active_page
