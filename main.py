@@ -1560,7 +1560,6 @@ class PDFViewer(QGraphicsView):
         self._pan_origin = None
         self._active_tool = None
         self._preview_item: QGraphicsPixmapItem | None = None
-        self._preview_badge = False
         self.setMouseTracking(True)
         self.viewport().setMouseTracking(True)
 
@@ -1591,7 +1590,6 @@ class PDFViewer(QGraphicsView):
         self._zone_items = []
         self._poly_preview_items = []
         self._preview_item = None
-        self._preview_badge = False
         self._raw_pixmap = pixmap
         self._page_item = QGraphicsPixmapItem(thicken_lines(pixmap))
         self._scene.addItem(self._page_item)
@@ -1721,31 +1719,39 @@ class PDFViewer(QGraphicsView):
             self._scene.removeItem(self._rect_item)
             self._rect_item = None
 
-    def set_cursor_preview(self, pixmap: QPixmap | None, badge: bool = False):
-        self.clear_cursor_preview()
+    def show_ghost(self, pixmap: QPixmap | None):
         if pixmap is None or pixmap.isNull():
+            self.clear_cursor_preview()
             return
-        if badge:
-            pixmap = pixmap.scaled(
-                56,
-                56,
-                Qt.AspectRatioMode.KeepAspectRatio,
-                Qt.TransformationMode.SmoothTransformation,
-            )
         item = QGraphicsPixmapItem(pixmap)
+        item.setOffset(-pixmap.width() / 2, -pixmap.height() / 2)
+        item.setOpacity(0.5)
+        self._set_preview(item)
+
+    def show_badge(self, pixmap: QPixmap | None):
+        if pixmap is None or pixmap.isNull():
+            self.clear_cursor_preview()
+            return
+        pixmap = pixmap.scaled(
+            56,
+            56,
+            Qt.AspectRatioMode.KeepAspectRatio,
+            Qt.TransformationMode.SmoothTransformation,
+        )
+        item = QGraphicsPixmapItem(pixmap)
+        item.setFlag(
+            QGraphicsPixmapItem.GraphicsItemFlag.ItemIgnoresTransformations, True
+        )
+        item.setOffset(16, 16)
+        item.setOpacity(0.9)
+        self._set_preview(item)
+
+    def _set_preview(self, item: QGraphicsPixmapItem):
+        self.clear_cursor_preview()
         item.setZValue(1000)
         item.setAcceptedMouseButtons(Qt.MouseButton.NoButton)
-        if badge:
-            item.setFlag(
-                QGraphicsPixmapItem.GraphicsItemFlag.ItemIgnoresTransformations, True
-            )
-            item.setOffset(16, 16)
-            item.setOpacity(0.9)
-        else:
-            item.setOpacity(0.5)
         self._scene.addItem(item)
         self._preview_item = item
-        self._preview_badge = badge
         self._move_cursor_preview(self.mapToScene(self.mapFromGlobal(QCursor.pos())))
 
     def clear_cursor_preview(self):
@@ -1754,15 +1760,8 @@ class PDFViewer(QGraphicsView):
             self._preview_item = None
 
     def _move_cursor_preview(self, scene_pos: QPointF):
-        if self._preview_item is None:
-            return
-        if self._preview_badge:
+        if self._preview_item is not None:
             self._preview_item.setPos(scene_pos)
-            return
-        pm = self._preview_item.pixmap()
-        self._preview_item.setPos(
-            scene_pos.x() - pm.width() / 2, scene_pos.y() - pm.height() / 2
-        )
 
     def zoom(self, delta: int):
         factor = 1.15 if delta > 0 else 1 / 1.15
@@ -2486,9 +2485,9 @@ class MainWindow(QMainWindow):
     def _update_marker_preview(self, *args):
         name = self._controller.active_tool_name
         if name == "add_marker":
-            self.viewer.set_cursor_preview(self._marker_preview_pixmap())
+            self.viewer.show_ghost(self._marker_preview_pixmap())
         elif name == "set_symbol":
-            self.viewer.set_cursor_preview(self._entry_badge_pixmap(), badge=True)
+            self.viewer.show_badge(self._entry_badge_pixmap())
         else:
             self.viewer.clear_cursor_preview()
 
