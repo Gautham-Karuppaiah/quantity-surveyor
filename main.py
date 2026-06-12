@@ -2248,7 +2248,6 @@ class LandingWindow(QMainWindow):
         if not path:
             return
         if not path.endswith(".qsproj"):
-            os.remove(path)
             path = os.path.splitext(path)[0] + ".qsproj"
         engine = _make_engine(path)
         Base.metadata.create_all(engine)
