@@ -1094,6 +1094,63 @@ class TaskWorker(QObject):
             self.finished.emit()
 
 
+class ApplyCount(Command):
+    def __init__(self, page: Page, entry_ids: list[int], results: list):
+        self._page = page
+        self._entry_ids = entry_ids
+        self._results = results
+        self._added: list[Marker] = []
+        self._removed: list[Marker] = []
+
+    def execute(self, project, session):
+        self._removed = [
+            m
+            for m in list(self._page.markers)
+            if m.source == "auto" and m.legend_entry_id in self._entry_ids
+        ]
+        for m in self._removed:
+            self._page.markers.remove(m)
+            session.delete(m)
+        session.flush()
+        self._added = []
+        for entry_id, x, y, w, h, score in self._results:
+            marker = Marker(
+                legend_entry_id=entry_id,
+                page_id=self._page.id,
+                x=x,
+                y=y,
+                w=w,
+                h=h,
+                score=score,
+                source="auto",
+            )
+            self._page.markers.append(marker)
+            session.add(marker)
+            self._added.append(marker)
+        session.flush()
+
+    def undo(self, project, session):
+        for m in self._added:
+            self._page.markers.remove(m)
+            session.delete(m)
+        session.flush()
+        for m in self._added:
+            make_transient(m)
+            m.id = None
+        for m in self._removed:
+            make_transient(m)
+            m.id = None
+            self._page.markers.append(m)
+            session.add(m)
+        session.flush()
+
+    def notify(self, project):
+        for e in project.legend_entries:
+            if e.id in self._entry_ids:
+                e.dirty = False
+        project.notify_markers_changed()
+
+
 class CountSymbols(AsyncTask):
     THRESHOLD = 0.6
     COLOR_SAT_MIN = 30
@@ -1185,42 +1242,10 @@ class CountSymbols(AsyncTask):
         return results
 
     def apply(self, project, session, result):
-        existing = (
-            session.execute(
-                select(Marker).where(
-                    Marker.page_id == self._page_id,
-                    Marker.source == "auto",
-                    Marker.legend_entry_id.in_(self._entry_ids),
-                )
-            )
-            .scalars()
-            .all()
-        )
-        for m in existing:
-            session.delete(m)
-        session.flush()
-        for entry_id, x, y, w, h, score in result:
-            session.add(
-                Marker(
-                    legend_entry_id=entry_id,
-                    page_id=self._page_id,
-                    x=x,
-                    y=y,
-                    w=w,
-                    h=h,
-                    score=score,
-                    source="auto",
-                )
-            )
-        session.flush()
         page = project.active_page
-        if page and page.id == self._page_id:
-            session.expire(page, ["markers"])
-            _ = page.markers
-        for e in project.legend_entries:
-            if e.id in self._entry_ids:
-                e.dirty = False
-        project.notify_markers_changed()
+        if page is None or page.id != self._page_id:
+            page = session.get(Page, self._page_id)
+        return ApplyCount(page, self._entry_ids, result)
 
     def _color_patches(self, samples, page_bgr, pw, ph):
         dominant_hue, dominant_sat = self._dominant_color(samples)
@@ -1498,8 +1523,10 @@ class AppController(QObject):
 
     def _on_async_done(self, task, worker):
         if worker.ok:
-            task.apply(self._project, self._session, worker.result)
+            follow_up = task.apply(self._project, self._session, worker.result)
             self._session.commit()
+            if isinstance(follow_up, Command):
+                self.dispatch(follow_up)
         worker.deleteLater()
         self._thread = None
         self._worker = None
