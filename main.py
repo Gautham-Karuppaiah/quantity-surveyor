@@ -315,7 +315,7 @@ def bgr_to_qpixmap(arr: np.ndarray) -> QPixmap:
 
 def thicken_lines(pixmap: QPixmap) -> QPixmap:
     arr = qpixmap_to_bgr(pixmap)
-    arr = cv2.erode(arr, np.ones((2, 2), np.uint8))
+    #arr = cv2.erode(arr, np.ones((2, 2), np.uint8))
     return bgr_to_qpixmap(arr)
 
 
@@ -750,6 +750,8 @@ class Project(QObject):
     markers_changed = pyqtSignal()
     zones_changed = pyqtSignal()
 
+    MAX_RESIDENT_PAGES = 3
+
     def __init__(self):
         super().__init__()
         self._legend_entries: list[LegendEntry] = []
@@ -757,6 +759,7 @@ class Project(QObject):
         self._active_drawing: Drawing | None = None
         self._active_legend_entry: LegendEntry | None = None
         self.drawings: list[Drawing] = []
+        self._resident_pages: deque[Page] = deque()
 
     @property
     def active_legend_entry(self):
@@ -787,7 +790,18 @@ class Project(QObject):
     @active_page.setter
     def active_page(self, page: Page | None):
         self._active_page = page
+        if page is not None:
+            self._track_resident(page)
         self.active_page_changed.emit()
+
+    def _track_resident(self, page: Page):
+        try:
+            self._resident_pages.remove(page)
+        except ValueError:
+            pass
+        self._resident_pages.append(page)
+        while len(self._resident_pages) > self.MAX_RESIDENT_PAGES:
+            self._resident_pages.popleft().pixmap = None
 
     def add_drawing(self, drawing: Drawing):
         self.drawings.append(drawing)
