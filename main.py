@@ -1589,7 +1589,7 @@ class PDFViewer(QGraphicsView):
         super().__init__()
         self._scene = QGraphicsScene()
         self.setScene(self._scene)
-        self.setDragMode(QGraphicsView.DragMode.ScrollHandDrag)
+        self.setCursor(Qt.CursorShape.OpenHandCursor)
         self._page_item: QGraphicsPixmapItem | None = None
         self._raw_pixmap: QPixmap | None = None
         self._rect_item: QGraphicsRectItem | None = None
@@ -1598,7 +1598,7 @@ class PDFViewer(QGraphicsView):
         self._focus_entry_id: int | None = None
         self._zone_items: list = []
         self._poly_preview_items: list = []
-        self._pan_origin = None
+        self._pan_last = None
         self._active_tool = None
         self._preview_item: QGraphicsPixmapItem | None = None
         self.setMouseTracking(True)
@@ -1610,14 +1610,25 @@ class PDFViewer(QGraphicsView):
         self._active_tool = tool
         if tool:
             tool.activate(self)
-            self.setDragMode(QGraphicsView.DragMode.NoDrag)
-            if tool.cursor is not None:
-                self.setCursor(tool.cursor)
-            else:
-                self.unsetCursor()
+        self._reset_cursor()
+
+    def _reset_cursor(self):
+        if self._active_tool is None:
+            self.setCursor(Qt.CursorShape.OpenHandCursor)
+        elif self._active_tool.cursor is not None:
+            self.setCursor(self._active_tool.cursor)
         else:
-            self.setDragMode(QGraphicsView.DragMode.ScrollHandDrag)
             self.unsetCursor()
+
+    def _begin_pan(self, pos):
+        self._pan_last = pos
+        self.setCursor(Qt.CursorShape.ClosedHandCursor)
+
+    def _pan_held(self, event):
+        buttons = event.buttons()
+        return bool(buttons & Qt.MouseButton.MiddleButton) or (
+            bool(buttons & Qt.MouseButton.LeftButton) and self._active_tool is None
+        )
 
     def show_page(self, page):
         self.load_pixmap(page.pixmap)
@@ -1827,25 +1838,30 @@ class PDFViewer(QGraphicsView):
     def mousePressEvent(self, event):
         if event.button() == Qt.MouseButton.MiddleButton:
             if not (self._active_tool and self._active_tool.is_started):
-                self._pan_origin = event.pos()
-                self.setCursor(Qt.CursorShape.ClosedHandCursor)
+                self._begin_pan(event.pos())
             return
-        if event.button() == Qt.MouseButton.LeftButton and self._active_tool:
-            self._active_tool.on_press(self.mapToScene(event.pos()))
-        else:
-            super().mousePressEvent(event)
+        if event.button() == Qt.MouseButton.LeftButton:
+            if self._active_tool:
+                self._active_tool.on_press(self.mapToScene(event.pos()))
+            else:
+                self._begin_pan(event.pos())
+            return
+        super().mousePressEvent(event)
 
     def mouseMoveEvent(self, event):
-        if self._pan_origin is not None:
-            delta = event.pos() - self._pan_origin
-            self._pan_origin = event.pos()
-            self.horizontalScrollBar().setValue(
-                self.horizontalScrollBar().value() - delta.x()
-            )
-            self.verticalScrollBar().setValue(
-                self.verticalScrollBar().value() - delta.y()
-            )
-            return
+        if self._pan_last is not None:
+            if self._pan_held(event):
+                delta = event.pos() - self._pan_last
+                self._pan_last = event.pos()
+                self.horizontalScrollBar().setValue(
+                    self.horizontalScrollBar().value() - delta.x()
+                )
+                self.verticalScrollBar().setValue(
+                    self.verticalScrollBar().value() - delta.y()
+                )
+                return
+            self._pan_last = None
+            self._reset_cursor()
         if self._active_tool:
             self._active_tool.on_move(self.mapToScene(event.pos()))
         if self._preview_item is not None:
@@ -1853,15 +1869,10 @@ class PDFViewer(QGraphicsView):
         super().mouseMoveEvent(event)
 
     def mouseReleaseEvent(self, event):
-        if (
-            event.button() == Qt.MouseButton.MiddleButton
-            and self._pan_origin is not None
-        ):
-            self._pan_origin = None
-            if self._active_tool and self._active_tool.cursor is not None:
-                self.setCursor(self._active_tool.cursor)
-            else:
-                self.unsetCursor()
+        if self._pan_last is not None:
+            if not self._pan_held(event):
+                self._pan_last = None
+                self._reset_cursor()
             return
         if event.button() == Qt.MouseButton.LeftButton and self._active_tool:
             self._active_tool.on_release(self.mapToScene(event.pos()))
