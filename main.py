@@ -82,7 +82,7 @@ from PyQt6.QtCore import (
 
 os.environ["QT_QPA_PLATFORMTHEME"] = "xdgdesktopportal"
 
-DPI = 500
+DPI = 300
 WHITE_THRESHOLD = 240
 
 
@@ -315,7 +315,7 @@ def bgr_to_qpixmap(arr: np.ndarray) -> QPixmap:
 
 def thicken_lines(pixmap: QPixmap) -> QPixmap:
     arr = qpixmap_to_bgr(pixmap)
-    #arr = cv2.erode(arr, np.ones((2, 2), np.uint8))
+    # arr = cv2.erode(arr, np.ones((2, 2), np.uint8))
     return bgr_to_qpixmap(arr)
 
 
@@ -2133,6 +2133,7 @@ class LegendSwitcher(QWidget):
         self._list.setUniformItemSizes(True)
         self._list.itemClicked.connect(self._accept_item)
         self._list.installEventFilter(self)
+        self._list.viewport().installEventFilter(self)
 
         layout = QVBoxLayout(self)
         layout.setContentsMargins(0, 0, 0, 0)
@@ -2186,7 +2187,7 @@ class LegendSwitcher(QWidget):
             if key == Qt.Key.Key_Escape:
                 self.close()
                 return True
-        if obj is self._list and event.type() == QEvent.Type.Wheel:
+        if obj is self._list.viewport() and event.type() == QEvent.Type.Wheel:
             count = self._list.count()
             if count:
                 row = self._list.currentRow()
@@ -2415,102 +2416,66 @@ class MainWindow(QMainWindow):
         self._toolbar = QToolBar()
         self.addToolBar(self._toolbar)
 
-        import_action = QAction("Import Drawing", self)
-        import_action.setShortcut("Ctrl+I")
-        import_action.triggered.connect(self._import_drawing)
-        self._toolbar.addAction(import_action)
+        toolbar_actions = [
+            ("Import Drawing", "Ctrl+I", self._import_drawing),
+            ("Load Legend", "L", lambda: start_legend_select(self._controller)),
+            ("Add Entry", "E", lambda: start_add_legend_entry(self._controller, self)),
+            ("Set Symbol", "S", self._set_symbol),
+            ("Count", "C", self._dispatch_count),
+            ("Add Marker", "M", self._add_marker_mode),
+            ("Delete Marker", "D", lambda: start_delete_marker(self._controller)),
+            None,
+            ("Export", "Ctrl+E", self._export),
+            None,
+            (
+                "Draw Zone (Polygon)",
+                "Shift+Z",
+                lambda: start_draw_zone_polygon(self._controller, self),
+            ),
+            (
+                "Draw Zone (Rect)",
+                "Z",
+                lambda: start_draw_zone_rect(self._controller, self),
+            ),
+            ("Delete Zone", "Shift+D", lambda: start_delete_zone(self._controller)),
+            None,
+            ("Focus", "F", self._update_focus, True),
+        ]
 
-        legend_action = QAction("Load Legend", self)
-        legend_action.setShortcut("L")
-        legend_action.triggered.connect(lambda: start_legend_select(self._controller))
-        self._toolbar.addAction(legend_action)
-
-        add_entry_action = QAction("Add Entry", self)
-        add_entry_action.setShortcut("E")
-        add_entry_action.triggered.connect(
-            lambda: start_add_legend_entry(self._controller, self)
-        )
-        self._toolbar.addAction(add_entry_action)
-
-        set_symbol_action = QAction("Set Symbol", self)
-        set_symbol_action.setShortcut("S")
-        set_symbol_action.triggered.connect(self._set_symbol)
-        self._toolbar.addAction(set_symbol_action)
-
-        count_action = QAction("Count", self)
-        count_action.setShortcut("C")
-        count_action.triggered.connect(self._dispatch_count)
-        self._toolbar.addAction(count_action)
-
-        add_marker_action = QAction("Add Marker", self)
-        add_marker_action.setShortcut("M")
-        add_marker_action.triggered.connect(self._add_marker_mode)
-        self._toolbar.addAction(add_marker_action)
-
-        delete_marker_action = QAction("Delete Marker", self)
-        delete_marker_action.setShortcut("D")
-        delete_marker_action.triggered.connect(
-            lambda: start_delete_marker(self._controller)
-        )
-        self._toolbar.addAction(delete_marker_action)
-
-        self._toolbar.addSeparator()
-
-        export_action = QAction("Export", self)
-        export_action.setShortcut("Ctrl+E")
-        export_action.triggered.connect(self._export)
-        self._toolbar.addAction(export_action)
-
-        self._toolbar.addSeparator()
-
-        draw_zone_poly_action = QAction("Draw Zone (Polygon)", self)
-        draw_zone_poly_action.setShortcut("Shift+Z")
-        draw_zone_poly_action.triggered.connect(
-            lambda: start_draw_zone_polygon(self._controller, self)
-        )
-        self._toolbar.addAction(draw_zone_poly_action)
-
-        draw_zone_rect_action = QAction("Draw Zone (Rect)", self)
-        draw_zone_rect_action.setShortcut("Z")
-        draw_zone_rect_action.triggered.connect(
-            lambda: start_draw_zone_rect(self._controller, self)
-        )
-        self._toolbar.addAction(draw_zone_rect_action)
-
-        delete_zone_action = QAction("Delete Zone", self)
-        delete_zone_action.setShortcut("Shift+D")
-        delete_zone_action.triggered.connect(
-            lambda: start_delete_zone(self._controller)
-        )
-        self._toolbar.addAction(delete_zone_action)
-
-        self._toolbar.addSeparator()
-
-        self._focus_action = QAction("Focus", self)
-        self._focus_action.setCheckable(True)
-        self._focus_action.setShortcut("F")
-        self._focus_action.toggled.connect(self._update_focus)
-        self._toolbar.addAction(self._focus_action)
+        self._commands = []
+        for entry in toolbar_actions:
+            if entry is None:
+                self._toolbar.addSeparator()
+                continue
+            name, shortcut, run = entry[0], entry[1], entry[2]
+            checkable = len(entry) > 3 and entry[3]
+            action = QAction(name, self)
+            action.setShortcut(shortcut)
+            if checkable:
+                action.setCheckable(True)
+                action.toggled.connect(run)
+                self._focus_action = action
+            else:
+                action.triggered.connect(run)
+            self._toolbar.addAction(action)
+            self._commands.append(action)
 
         for action in self._toolbar.actions():
             shortcut = action.shortcut().toString()
             if shortcut:
                 action.setToolTip(f"{action.text()} ({shortcut})")
 
-        undo_action = QAction("Undo", self)
-        undo_action.setShortcut("Ctrl+Z")
-        undo_action.triggered.connect(self._controller.undo)
-        self.addAction(undo_action)
-
-        redo_action = QAction("Redo", self)
-        redo_action.setShortcut("Ctrl+Y")
-        redo_action.triggered.connect(self._controller.redo)
-        self.addAction(redo_action)
-
-        switch_action = QAction("Select Legend", self)
-        switch_action.setShortcut("Q")
-        switch_action.triggered.connect(self._open_switcher)
-        self.addAction(switch_action)
+        global_actions = [
+            ("Undo", "Ctrl+Z", self._controller.undo),
+            ("Redo", "Ctrl+Y", self._controller.redo),
+            ("Select Legend", "Q", self._open_switcher),
+        ]
+        for name, shortcut, run in global_actions:
+            action = QAction(name, self)
+            action.setShortcut(shortcut)
+            action.triggered.connect(run)
+            self.addAction(action)
+            self._commands.append(action)
 
     def _open_switcher(self):
         self._switcher.popup()
