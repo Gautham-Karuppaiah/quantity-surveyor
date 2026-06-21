@@ -1,0 +1,92 @@
+import cv2
+import fitz
+import numpy as np
+from PyQt6.QtGui import QPixmap, QImage
+
+DPI = 300
+WHITE_THRESHOLD = 240
+
+
+def remove_border(img: np.ndarray) -> np.ndarray:
+    h, w = img.shape[:2]
+    binary = (img.min(axis=2) < WHITE_THRESHOLD).astype(np.uint8) * 255
+    flood = binary.copy()
+    flood_mask = np.zeros((h + 2, w + 2), np.uint8)
+    for x in range(w):
+        if flood[0, x] == 255:
+            cv2.floodFill(flood, flood_mask, (x, 0), 128, flags=8)
+        if flood[h - 1, x] == 255:
+            cv2.floodFill(flood, flood_mask, (x, h - 1), 128, flags=8)
+    for y in range(h):
+        if flood[y, 0] == 255:
+            cv2.floodFill(flood, flood_mask, (0, y), 128, flags=8)
+        if flood[y, w - 1] == 255:
+            cv2.floodFill(flood, flood_mask, (w - 1, y), 128, flags=8)
+    result = img.copy()
+    result[flood == 128] = 255
+    return result
+
+
+def tight_crop(img: np.ndarray, pad: int = 4) -> np.ndarray:
+    mask = img.min(axis=2) < WHITE_THRESHOLD
+    rows = np.any(mask, axis=1)
+    cols = np.any(mask, axis=0)
+    if not rows.any():
+        return img
+    rmin, rmax = np.where(rows)[0][[0, -1]]
+    cmin, cmax = np.where(cols)[0][[0, -1]]
+    h, w = img.shape[:2]
+    rmin = max(0, rmin - pad)
+    rmax = min(h - 1, rmax + pad)
+    cmin = max(0, cmin - pad)
+    cmax = min(w - 1, cmax + pad)
+    return img[rmin : rmax + 1, cmin : cmax + 1]
+
+
+def qpixmap_to_bgr(pixmap: QPixmap) -> np.ndarray:
+    qimg = pixmap.toImage().convertToFormat(QImage.Format.Format_RGB888)
+    w, h = qimg.width(), qimg.height()
+    stride = qimg.bytesPerLine()
+    ptr = qimg.bits()
+    ptr.setsize(h * stride)
+    arr = (
+        np.frombuffer(ptr, dtype=np.uint8)
+        .reshape((h, stride))[:, : w * 3]
+        .reshape((h, w, 3))
+        .copy()
+    )
+    return cv2.cvtColor(arr, cv2.COLOR_RGB2BGR)
+
+
+def bgr_to_qpixmap(arr: np.ndarray) -> QPixmap:
+    rgb = cv2.cvtColor(arr, cv2.COLOR_BGR2RGB)
+    h, w = rgb.shape[:2]
+    qimg = QImage(rgb.data, w, h, w * 3, QImage.Format.Format_RGB888).copy()
+    return QPixmap.fromImage(qimg)
+
+
+def thicken_lines(pixmap: QPixmap) -> QPixmap:
+    arr = qpixmap_to_bgr(pixmap)
+    # arr = cv2.erode(arr, np.ones((2, 2), np.uint8))
+    return bgr_to_qpixmap(arr)
+
+
+def render_page_bytes(doc: fitz.Document, page_index: int) -> bytes:
+    page = doc[page_index]
+    mat = fitz.Matrix(DPI / 72, DPI / 72)
+    fitz.TOOLS.set_aa_level(8)
+    pix = page.get_pixmap(matrix=mat, alpha=False)
+    img = (
+        np.frombuffer(pix.samples, dtype=np.uint8)
+        .reshape(pix.height, pix.width, 3)
+        .copy()
+    )
+    img = np.clip(255 - (255 - img.astype(np.int32)) * 3, 0, 255).astype(np.uint8)
+    _, buf = cv2.imencode(".png", cv2.cvtColor(img, cv2.COLOR_RGB2BGR))
+    return buf.tobytes()
+
+
+def pixmap_from_bytes(data: bytes) -> QPixmap:
+    pixmap = QPixmap()
+    pixmap.loadFromData(data)
+    return pixmap

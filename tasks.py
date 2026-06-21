@@ -1,0 +1,826 @@
+import os
+import json
+
+import xlsxwriter
+import cv2
+import fitz
+import numpy as np
+from img2table.document import Image as TableImage
+from img2table.ocr import EasyOCR
+from sqlalchemy import select
+from sqlalchemy.orm import Session, make_transient
+from PyQt6.QtCore import QObject, pyqtSignal
+
+from models import (
+    Drawing,
+    Page,
+    LegendEntry,
+    Sample,
+    Marker,
+    ProjectState,
+    Zone,
+)
+from imaging import (
+    WHITE_THRESHOLD,
+    remove_border,
+    tight_crop,
+    bgr_to_qpixmap,
+    render_page_bytes,
+    pixmap_from_bytes,
+)
+
+
+def _zone_counts(page, entries: list) -> dict:
+    if not page or not page.zones or not page.markers:
+        return {}
+    contours = {
+        zone.id: np.array(zone.points, dtype=np.float32).reshape(-1, 1, 2)
+        for zone in page.zones
+    }
+    counts = {}
+    for marker in page.markers:
+        cx = marker.x + marker.w / 2
+        cy = marker.y + marker.h / 2
+        for zone in page.zones:
+            key = (zone.id, marker.legend_entry_id)
+            counts.setdefault(key, 0)
+            if cv2.pointPolygonTest(contours[zone.id], (cx, cy), False) >= 0:
+                counts[key] += 1
+    return counts
+
+
+def load_page(page: Page, session: Session) -> None:
+    session.refresh(page, ["image_data"])
+    page.pixmap = pixmap_from_bytes(page.image_data)
+    _ = page.markers
+    _ = page.zones
+
+
+def extract_legend_data(bgr: np.ndarray):
+    print(f"[legend] input image: {bgr.shape[1]}x{bgr.shape[0]}px")
+    _, buf = cv2.imencode(".png", bgr)
+    ocr = EasyOCR(lang=["en"])
+    doc = TableImage(src=buf.tobytes())
+    tables = doc.extract_tables(ocr=ocr)
+    print(f"[legend] tables found: {len(tables)}")
+    entries = []
+    for t_idx, table in enumerate(tables):
+        rows = list(table.content.values())
+        print(f"[legend] table {t_idx}: {len(rows)} rows")
+        for row in rows:
+            if len(row) < 2:
+                print(f"[legend]   skipped row (only {len(row)} cell(s))")
+                continue
+            symbol_cell, label_cell = row[0], row[1]
+            label = " ".join((label_cell.value or "").split())
+            bx1, by1 = symbol_cell.bbox.x1, symbol_cell.bbox.y1
+            bx2, by2 = symbol_cell.bbox.x2, symbol_cell.bbox.y2
+            cell_bgr = bgr[by1:by2, bx1:bx2]
+            if cell_bgr.size == 0:
+                print(
+                    f"[legend]   skipped '{label}': empty crop at ({bx1},{by1})-({bx2},{by2})"
+                )
+                continue
+            clean = tight_crop(remove_border(cell_bgr))
+            mask = (clean.min(axis=2) < WHITE_THRESHOLD).astype(np.uint8) * 255
+            nonzero = int(mask.sum() / 255)
+            print(
+                f"[legend]   entry '{label}': crop {clean.shape[1]}x{clean.shape[0]}px, {nonzero} mask px"
+            )
+            entries.append((label, clean, mask))
+    print(f"[legend] done: {len(entries)} entries extracted")
+    return entries
+
+
+class Task:
+    def execute(self, project, session):
+        raise NotImplementedError
+
+
+class Command(Task):
+    def undo(self, project, session):
+        raise NotImplementedError
+
+
+class AsyncTask:
+    def prepare(self, project, session):
+        return None
+
+    def run(self, payload, engine, progress):
+        raise NotImplementedError
+
+    def apply(self, project, session, result):
+        pass
+
+
+class ExtractLegend(AsyncTask):
+    def __init__(self, crop_bgr: np.ndarray):
+        self._crop_bgr = crop_bgr
+
+    def prepare(self, project, session):
+        return self._crop_bgr
+
+    def run(self, payload, engine, progress):
+        return extract_legend_data(payload)
+
+    def apply(self, project, session, result):
+        entries = []
+        for label, image, mask in result:
+            _, img_buf = cv2.imencode(".png", image)
+            _, mask_buf = cv2.imencode(".png", mask)
+            entry = LegendEntry(label=label)
+            entry.image = image
+            entry.mask = mask
+            entry.pixmap = bgr_to_qpixmap(image)
+            entry.image_data = img_buf.tobytes()
+            entry.mask_data = mask_buf.tobytes()
+            session.add(entry)
+            entries.append(entry)
+        project.legend_entries.extend(entries)
+        project.notify_legend_reset()
+
+
+class SetLegendSample(Task):
+    def __init__(self, entry: LegendEntry, image_bgr: np.ndarray):
+        self._entry = entry
+        self._image_bgr = image_bgr
+
+    def execute(self, project, session):
+        clean = tight_crop(self._image_bgr)
+        mask = (clean.min(axis=2) < WHITE_THRESHOLD).astype(np.uint8) * 255
+        _, img_buf = cv2.imencode(".png", clean)
+        _, mask_buf = cv2.imencode(".png", mask)
+        sample = Sample(
+            legend_entry_id=self._entry.id,
+            image_data=img_buf.tobytes(),
+            mask_data=mask_buf.tobytes(),
+        )
+        sample.image = clean
+        sample.mask = mask
+        sample.pixmap = bgr_to_qpixmap(clean)
+        session.add(sample)
+        session.flush()
+        self._entry.samples.append(sample)
+        self._entry.dirty = True
+
+    def notify(self, project):
+        project.notify_legend_sample_inserted(self._entry, len(self._entry.samples) - 1)
+
+
+class AddLegendEntryFromSample(Task):
+    def __init__(self, label: str, image_bgr: np.ndarray):
+        self._label = label
+        self._image_bgr = image_bgr
+
+    def execute(self, project, session):
+        clean = tight_crop(self._image_bgr)
+        mask = (clean.min(axis=2) < WHITE_THRESHOLD).astype(np.uint8) * 255
+        _, img_buf = cv2.imencode(".png", clean)
+        _, mask_buf = cv2.imencode(".png", mask)
+        entry = LegendEntry(
+            label=self._label,
+            image_data=img_buf.tobytes(),
+            mask_data=mask_buf.tobytes(),
+            auto_count=True,
+        )
+        entry.image = clean
+        entry.mask = mask
+        entry.pixmap = bgr_to_qpixmap(clean)
+        entry.dirty = True
+        sample = Sample(image_data=img_buf.tobytes(), mask_data=mask_buf.tobytes())
+        sample.image = clean
+        sample.mask = mask
+        sample.pixmap = bgr_to_qpixmap(clean)
+        entry.samples.append(sample)
+        session.add(entry)
+        session.flush()
+        project.legend_entries.append(entry)
+
+    def notify(self, project):
+        project.notify_legend_entry_inserted(len(project.legend_entries) - 1)
+
+
+class RemoveLegendEntry(Task):
+    def __init__(self, entry: LegendEntry):
+        self._entry = entry
+        self._row = -1
+
+    def pre_notify(self, project):
+        self._row = project.legend_entries.index(self._entry)
+        project.notify_legend_entry_about_to_be_removed(self._row)
+
+    def execute(self, project, session):
+        for marker in list(self._entry.markers):
+            marker.page.markers.remove(marker)
+        session.delete(self._entry)
+        session.flush()
+        project.legend_entries.remove(self._entry)
+
+    def notify(self, project):
+        project.notify_legend_entry_removed()
+        project.notify_markers_changed()
+
+
+class RemoveSample(Task):
+    def __init__(self, entry: LegendEntry, sample: "Sample"):
+        self._entry = entry
+        self._sample = sample
+        self._row = -1
+
+    def pre_notify(self, project):
+        self._row = self._entry.samples.index(self._sample)
+        project.notify_legend_sample_about_to_be_removed(self._entry, self._row)
+
+    def execute(self, project, session):
+        self._entry.samples.remove(self._sample)
+        session.delete(self._sample)
+        session.flush()
+        self._entry.dirty = True
+
+    def notify(self, project):
+        project.notify_legend_sample_removed()
+
+
+class RenameLegendEntry(Task):
+    def __init__(self, entry: LegendEntry, label: str):
+        self._entry = entry
+        self._label = label
+
+    def execute(self, project, session):
+        self._entry.label = self._label
+        session.flush()
+
+    def notify(self, project):
+        project.notify_legend_entry_renamed(self._entry)
+
+
+class LoadProject(Task):
+    def execute(self, project, session):
+        drawings = list(session.scalars(select(Drawing)))
+        for drawing in drawings:
+            drawing.last_page_index = drawing.last_page
+            project.add_drawing(drawing)
+
+        legend_entries = list(session.scalars(select(LegendEntry)))
+        for entry in legend_entries:
+            entry.image = cv2.imdecode(
+                np.frombuffer(entry.image_data, np.uint8), cv2.IMREAD_COLOR
+            )
+            entry.mask = cv2.imdecode(
+                np.frombuffer(entry.mask_data, np.uint8), cv2.IMREAD_GRAYSCALE
+            )
+            entry.pixmap = bgr_to_qpixmap(entry.image)
+            entry.dirty = True
+            for sample in entry.samples:
+                sample.image = cv2.imdecode(
+                    np.frombuffer(sample.image_data, np.uint8), cv2.IMREAD_COLOR
+                )
+                sample.mask = cv2.imdecode(
+                    np.frombuffer(sample.mask_data, np.uint8), cv2.IMREAD_GRAYSCALE
+                )
+                sample.pixmap = bgr_to_qpixmap(sample.image)
+        if legend_entries:
+            project.legend_entries.extend(legend_entries)
+            project.notify_legend_reset()
+
+        state = session.scalar(select(ProjectState))
+        if not state or state.last_opened_drawing_id is None:
+            return
+
+        active_drawing = session.get(Drawing, state.last_opened_drawing_id)
+        if active_drawing is None:
+            return
+
+        project.active_drawing = active_drawing
+        last_page_index = min(
+            active_drawing.last_page_index, len(active_drawing.pages) - 1
+        )
+        page = active_drawing.pages[last_page_index]
+        load_page(page, session)
+        project.active_page = page
+
+
+class SwitchPage(Task):
+    def __init__(self, page: "Page"):
+        self._page = page
+
+    def execute(self, project, session):
+        if self._page.pixmap is None:
+            load_page(self._page, session)
+        drawing = self._page.drawing
+        drawing.last_page = self._page.page_number
+        drawing.last_page_index = drawing.pages.index(self._page)
+        project.active_page = self._page
+
+
+class SwitchDrawing(Task):
+    def __init__(self, drawing: "Drawing"):
+        self._drawing = drawing
+
+    def execute(self, project, session):
+        project.active_drawing = self._drawing
+        last_page_index = min(
+            self._drawing.last_page_index, len(self._drawing.pages) - 1
+        )
+        page = self._drawing.pages[last_page_index]
+        if page.pixmap is None:
+            load_page(page, session)
+        self._drawing.last_page = page.page_number
+        project.active_page = page
+
+
+class ImportDrawing(AsyncTask):
+    def __init__(self, path: str):
+        self.path = path
+
+    def prepare(self, project, session):
+        return self.path
+
+    def run(self, payload, engine, progress):
+        doc = fitz.open(payload)
+        total = len(doc)
+        with Session(engine) as session:
+            drawing = Drawing(name=os.path.basename(payload))
+            session.add(drawing)
+            for i in range(total):
+                page = Page(page_number=i, image_data=render_page_bytes(doc, i))
+                drawing.pages.append(page)
+                progress(i + 1, total)
+            session.flush()
+            drawing_id = drawing.id
+            session.commit()
+        doc.close()
+        return drawing_id
+
+    def apply(self, project, session, result):
+        drawing = session.get(Drawing, result)
+        drawing.last_page_index = 0
+        project.add_drawing(drawing)
+        project.active_drawing = drawing
+        if drawing.pages:
+            first_page = drawing.pages[0]
+            load_page(first_page, session)
+            project.active_page = first_page
+
+
+class ExportProject(Task):
+    def __init__(self, output_path: str):
+        self._output_path = output_path
+
+    def execute(self, project, session):
+        entries = session.scalars(select(LegendEntry).order_by(LegendEntry.id)).all()
+        drawings = session.scalars(select(Drawing).order_by(Drawing.id)).all()
+
+        rows = []
+        for drawing in drawings:
+            for page in drawing.pages:
+                if not page.zones:
+                    continue
+                counts = _zone_counts(page, [])
+                for zone in page.zones:
+                    rows.append(
+                        (
+                            drawing.name,
+                            f"Page {page.page_number + 1}",
+                            zone.name,
+                            zone.id,
+                            counts,
+                        )
+                    )
+
+        workbook = xlsxwriter.Workbook(self._output_path)
+        ws = workbook.add_worksheet("Counts")
+
+        header_fmt = workbook.add_format(
+            {"bold": True, "align": "center", "valign": "vcenter", "border": 1}
+        )
+        cell_fmt = workbook.add_format(
+            {"align": "center", "valign": "vcenter", "border": 1}
+        )
+
+        for col, label in enumerate(
+            ["Drawing", "Page", "Zone"] + [e.label for e in entries]
+        ):
+            ws.write(0, col, label, header_fmt)
+
+        for n, (_, _, zone_name, zone_id, counts) in enumerate(rows):
+            r = 1 + n
+            ws.write(r, 2, zone_name, cell_fmt)
+            for c, entry in enumerate(entries):
+                ws.write(r, 3 + c, counts.get((zone_id, entry.id), 0), cell_fmt)
+
+        i = 0
+        while i < len(rows):
+            drawing_name = rows[i][0]
+            j = i + 1
+            while j < len(rows) and rows[j][0] == drawing_name:
+                j += 1
+            r_start, r_end = 1 + i, j
+            if r_start == r_end:
+                ws.write(r_start, 0, drawing_name, cell_fmt)
+            else:
+                ws.merge_range(r_start, 0, r_end, 0, drawing_name, cell_fmt)
+            i = j
+
+        i = 0
+        while i < len(rows):
+            page_label, drawing_name = rows[i][1], rows[i][0]
+            j = i + 1
+            while (
+                j < len(rows)
+                and rows[j][1] == page_label
+                and rows[j][0] == drawing_name
+            ):
+                j += 1
+            r_start, r_end = 1 + i, j
+            if r_start == r_end:
+                ws.write(r_start, 1, page_label, cell_fmt)
+            else:
+                ws.merge_range(r_start, 1, r_end, 1, page_label, cell_fmt)
+            i = j
+
+        workbook.close()
+
+
+class AddMarker(Command):
+    def __init__(self, entry: LegendEntry, page: Page, x: int, y: int, w: int, h: int):
+        self._entry = entry
+        self._page = page
+        self._marker = Marker(
+            legend_entry_id=entry.id, page_id=page.id, x=x, y=y, w=w, h=h
+        )
+
+    def execute(self, project, session):
+        self._page.markers.append(self._marker)
+        session.add(self._marker)
+        session.flush()
+
+    def undo(self, project, session):
+        self._page.markers.remove(self._marker)
+        session.delete(self._marker)
+        session.flush()
+        make_transient(self._marker)
+        self._marker.id = None
+
+    def notify(self, project):
+        project.notify_markers_changed()
+
+
+class DeleteMarker(Command):
+    def __init__(self, marker: Marker, page: Page):
+        self._marker = marker
+        self._page = page
+
+    def execute(self, project, session):
+        self._page.markers.remove(self._marker)
+        session.delete(self._marker)
+
+    def undo(self, project, session):
+        make_transient(self._marker)
+        self._marker.id = None
+        self._page.markers.append(self._marker)
+        session.add(self._marker)
+        session.flush()
+
+    def notify(self, project):
+        project.notify_markers_changed()
+
+
+class AddZone(Command):
+    def __init__(self, page: Page, name: str, points: list):
+        self._page = page
+        self._zone = Zone(page_id=page.id, name=name, geometry=json.dumps(points))
+
+    def execute(self, project, session):
+        self._page.zones.append(self._zone)
+        session.add(self._zone)
+        session.flush()
+
+    def undo(self, project, session):
+        self._page.zones.remove(self._zone)
+        session.delete(self._zone)
+        session.flush()
+        make_transient(self._zone)
+        self._zone.id = None
+
+    def notify(self, project):
+        project.notify_zones_changed()
+
+
+class DeleteZone(Command):
+    def __init__(self, zone: Zone, page: Page):
+        self._zone = zone
+        self._page = page
+
+    def execute(self, project, session):
+        self._page.zones.remove(self._zone)
+        session.delete(self._zone)
+
+    def undo(self, project, session):
+        make_transient(self._zone)
+        self._zone.id = None
+        self._page.zones.append(self._zone)
+        session.add(self._zone)
+        session.flush()
+
+    def notify(self, project):
+        project.notify_zones_changed()
+
+
+class TaskWorker(QObject):
+    finished = pyqtSignal()
+    error = pyqtSignal(str)
+    progress = pyqtSignal(int, int)
+
+    def __init__(self, task, payload, engine):
+        super().__init__()
+        self._task = task
+        self._payload = payload
+        self._engine = engine
+        self.result = None
+        self.ok = False
+
+    def run(self):
+        try:
+            self.result = self._task.run(
+                self._payload, self._engine, self.progress.emit
+            )
+            self.ok = True
+        except Exception as e:
+            self.error.emit(str(e))
+        finally:
+            self.finished.emit()
+
+
+class ApplyCount(Command):
+    def __init__(self, page: Page, entry_ids: list[int], results: list):
+        self._page = page
+        self._entry_ids = entry_ids
+        self._results = results
+        self._added: list[Marker] = []
+        self._removed: list[Marker] = []
+
+    def execute(self, project, session):
+        self._removed = [
+            m
+            for m in list(self._page.markers)
+            if m.source == "auto" and m.legend_entry_id in self._entry_ids
+        ]
+        for m in self._removed:
+            self._page.markers.remove(m)
+            session.delete(m)
+        session.flush()
+        self._added = []
+        for entry_id, x, y, w, h, score in self._results:
+            marker = Marker(
+                legend_entry_id=entry_id,
+                page_id=self._page.id,
+                x=x,
+                y=y,
+                w=w,
+                h=h,
+                score=score,
+                source="auto",
+            )
+            self._page.markers.append(marker)
+            session.add(marker)
+            self._added.append(marker)
+        session.flush()
+
+    def undo(self, project, session):
+        for m in self._added:
+            self._page.markers.remove(m)
+            session.delete(m)
+        session.flush()
+        for m in self._added:
+            make_transient(m)
+            m.id = None
+        for m in self._removed:
+            make_transient(m)
+            m.id = None
+            self._page.markers.append(m)
+            session.add(m)
+        session.flush()
+
+    def notify(self, project):
+        for e in project.legend_entries:
+            if e.id in self._entry_ids:
+                e.dirty = False
+        project.notify_markers_changed()
+
+
+class CountSymbols(AsyncTask):
+    THRESHOLD = 0.6
+    COLOR_SAT_MIN = 30
+    HUE_TOLERANCE = 12
+    MIN_BLOB_AREA = 16
+
+    def __init__(self, page_id: int, page_bgr: np.ndarray, entry_ids: list[int]):
+        self._page_id = page_id
+        self._page_bgr = page_bgr
+        self._entry_ids = entry_ids
+
+    def prepare(self, project, session):
+        entries_data = []
+        for entry_id in self._entry_ids:
+            entry = session.get(LegendEntry, entry_id)
+            samples = [(s.image, s.mask) for s in entry.samples]
+            entries_data.append((entry_id, samples))
+        manual_by_entry = {}
+        rows = (
+            session.execute(
+                select(Marker).where(
+                    Marker.page_id == self._page_id,
+                    Marker.source == "manual",
+                    Marker.legend_entry_id.in_(self._entry_ids),
+                )
+            )
+            .scalars()
+            .all()
+        )
+        for m in rows:
+            manual_by_entry.setdefault(m.legend_entry_id, []).append(
+                (m.x, m.y, m.w, m.h)
+            )
+        return (entries_data, manual_by_entry)
+
+    def run(self, payload, engine, progress):
+        entries_data, manual_by_entry = payload
+        ph, pw = self._page_bgr.shape[:2]
+        total = len(entries_data)
+        results = []
+        for i, (entry_id, samples) in enumerate(entries_data):
+            manual_boxes = manual_by_entry.get(entry_id, [])
+            patches = self._color_patches(samples, self._page_bgr, pw, ph)
+            all_boxes = []
+            for image, mask in samples:
+                rotations = [image] + [
+                    cv2.rotate(image, f)
+                    for f in (
+                        cv2.ROTATE_90_CLOCKWISE,
+                        cv2.ROTATE_180,
+                        cv2.ROTATE_90_COUNTERCLOCKWISE,
+                    )
+                ]
+                for rot in rotations:
+                    rh, rw = rot.shape[:2]
+                    for px, py, patch in patches:
+                        if patch.shape[0] < rh or patch.shape[1] < rw:
+                            continue
+                        result = cv2.matchTemplate(patch, rot, cv2.TM_CCOEFF_NORMED)
+                        _, result_bin = cv2.threshold(
+                            result, self.THRESHOLD, 255, cv2.THRESH_BINARY
+                        )
+                        cnts, _ = cv2.findContours(
+                            result_bin.astype(np.uint8),
+                            cv2.RETR_EXTERNAL,
+                            cv2.CHAIN_APPROX_SIMPLE,
+                        )
+                        for cnt in cnts:
+                            x, y, w, h = cv2.boundingRect(cnt)
+                            cx = min(x + w // 2, result.shape[1] - 1)
+                            cy = min(y + h // 2, result.shape[0] - 1)
+                            all_boxes.append(
+                                (
+                                    px + x,
+                                    py + y,
+                                    px + x + rw,
+                                    py + y + rh,
+                                    float(result[cy, cx]),
+                                )
+                            )
+            for x1, y1, x2, y2, score in self._nms(all_boxes):
+                if any(
+                    x1 < mx + mw and x2 > mx and y1 < my + mh and y2 > my
+                    for (mx, my, mw, mh) in manual_boxes
+                ):
+                    continue
+                results.append((entry_id, x1, y1, x2 - x1, y2 - y1, score))
+            progress(i + 1, total)
+        return results
+
+    def apply(self, project, session, result):
+        page = project.active_page
+        if page is None or page.id != self._page_id:
+            page = session.get(Page, self._page_id)
+        return ApplyCount(page, self._entry_ids, result)
+
+    def _color_patches(self, samples, page_bgr, pw, ph):
+        dominant_hue, dominant_sat = self._dominant_color(samples)
+        if dominant_sat < self.COLOR_SAT_MIN:
+            return [(0, 0, page_bgr)]
+        tw = max(image.shape[1] for image, mask in samples)
+        th = max(image.shape[0] for image, mask in samples)
+        page_hsv = cv2.cvtColor(page_bgr, cv2.COLOR_BGR2HSV)
+        hue = dominant_hue
+        lo1 = np.array(
+            [max(hue - self.HUE_TOLERANCE, 0), self.COLOR_SAT_MIN, 30], dtype=np.uint8
+        )
+        hi1 = np.array([min(hue + self.HUE_TOLERANCE, 179), 255, 255], dtype=np.uint8)
+        color_mask = cv2.inRange(page_hsv, lo1, hi1)
+        if hue - self.HUE_TOLERANCE < 0:
+            lo2 = np.array(
+                [179 + hue - self.HUE_TOLERANCE, self.COLOR_SAT_MIN, 30], dtype=np.uint8
+            )
+            color_mask = cv2.bitwise_or(
+                color_mask,
+                cv2.inRange(page_hsv, lo2, np.array([179, 255, 255], dtype=np.uint8)),
+            )
+        elif hue + self.HUE_TOLERANCE > 179:
+            hi2 = np.array([hue + self.HUE_TOLERANCE - 179, 255, 255], dtype=np.uint8)
+            color_mask = cv2.bitwise_or(
+                color_mask,
+                cv2.inRange(
+                    page_hsv, np.array([0, self.COLOR_SAT_MIN, 30], dtype=np.uint8), hi2
+                ),
+            )
+        cnts, _ = cv2.findContours(
+            color_mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE
+        )
+        rects = [
+            [x, y, x + w, y + h]
+            for cnt in cnts
+            for x, y, w, h in [cv2.boundingRect(cnt)]
+            if w * h >= self.MIN_BLOB_AREA
+        ]
+        if not rects:
+            return [(0, 0, page_bgr)]
+        merged = self._merge_rects(rects, tw, th)
+        return [
+            (
+                max(x1 - tw, 0),
+                max(y1 - th, 0),
+                page_bgr[
+                    max(y1 - th, 0) : min(y2 + th, ph),
+                    max(x1 - tw, 0) : min(x2 + tw, pw),
+                ],
+            )
+            for x1, y1, x2, y2 in merged
+        ]
+
+    def _dominant_color(self, samples):
+        all_fg = []
+        for image, mask in samples:
+            hsv = cv2.cvtColor(image, cv2.COLOR_BGR2HSV)
+            fg = (
+                hsv[mask > 0]
+                if mask is not None and mask.shape == image.shape[:2]
+                else hsv.reshape(-1, 3)
+            )
+            all_fg.append(fg)
+        fg = np.concatenate(all_fg) if all_fg else np.empty((0, 3), dtype=np.uint8)
+        if len(fg) == 0:
+            return 0, 0
+        sat = fg[:, 1].astype(float)
+        weights = sat / (sat.sum() + 1e-6)
+        return int(np.average(fg[:, 0], weights=weights)), int(fg[:, 1].mean())
+
+    def _merge_rects(self, rects, tw, th):
+        changed = True
+        while changed:
+            changed = False
+            merged = []
+            used = [False] * len(rects)
+            for i, a in enumerate(rects):
+                if used[i]:
+                    continue
+                ax1, ay1, ax2, ay2 = a
+                for j, b in enumerate(rects):
+                    if i == j or used[j]:
+                        continue
+                    bx1, by1, bx2, by2 = b
+                    if (
+                        ax2 + tw >= bx1
+                        and bx2 + tw >= ax1
+                        and ay2 + th >= by1
+                        and by2 + th >= ay1
+                    ):
+                        ax1, ay1 = min(ax1, bx1), min(ay1, by1)
+                        ax2, ay2 = max(ax2, bx2), max(ay2, by2)
+                        used[j] = True
+                        changed = True
+                merged.append([ax1, ay1, ax2, ay2])
+                used[i] = True
+            rects = merged
+        return rects
+
+    def _nms(self, boxes, overlap=0.3):
+        if not boxes:
+            return []
+        boxes = sorted(boxes, key=lambda b: (b[2] - b[0]) * (b[3] - b[1]), reverse=True)
+        kept = []
+        for box in boxes:
+            x1, y1, x2, y2 = box[:4]
+            for kb in kept:
+                kx1, ky1, kx2, ky2 = kb[:4]
+                ix1, iy1 = max(x1, kx1), max(y1, ky1)
+                ix2, iy2 = min(x2, kx2), min(y2, ky2)
+                if (
+                    ix2 > ix1
+                    and iy2 > iy1
+                    and (ix2 - ix1) * (iy2 - iy1) / ((x2 - x1) * (y2 - y1)) > overlap
+                ):
+                    break
+            else:
+                kept.append(box)
+        return kept
