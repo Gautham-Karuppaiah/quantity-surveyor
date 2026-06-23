@@ -588,10 +588,10 @@ class PDFViewer(QGraphicsView):
             self._zone_items.append(label)
 
     def zone_id_at(self, pos: QPointF) -> int | None:
+        zones = set(self._zone_items)
         for item in self._scene.items(pos):
-            zone_id = item.data(0)
-            if zone_id is not None:
-                return zone_id
+            if item in zones and item.data(0) is not None:
+                return item.data(0)
         return None
 
     def update_polygon_preview(self, points: list[QPointF], cursor: QPointF):
@@ -625,10 +625,10 @@ class PDFViewer(QGraphicsView):
         self._poly_preview_items = []
 
     def marker_id_at(self, pos: QPointF) -> int | None:
+        overlay = set(self._overlay_items)
         for item in self._scene.items(pos):
-            marker_id = item.data(0)
-            if marker_id is not None:
-                return marker_id
+            if item in overlay and item.data(0) is not None:
+                return item.data(0)
         return None
 
     def crop(self, rect: QRectF) -> QPixmap:
