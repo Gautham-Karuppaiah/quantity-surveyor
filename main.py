@@ -476,7 +476,7 @@ class PDFViewer(QGraphicsView):
         self._rect_item: QGraphicsRectItem | None = None
         self._overlay_items: list[QGraphicsRectItem] = []
         self._markers: list = []
-        self._focus_entry_id: int | None = None
+        self._focused_ids: set[int] = set()
         self._zone_items: list = []
         self._poly_preview_items: list = []
         self._pan_last = None
@@ -532,15 +532,12 @@ class PDFViewer(QGraphicsView):
         self._markers = markers
         self._draw_markers()
 
-    def set_focus_entry(self, entry_id: int | None):
-        self._focus_entry_id = entry_id
+    def set_focused_ids(self, ids):
+        self._focused_ids = set(ids)
         self._draw_markers()
 
     def _marker_style(self, marker):
-        if (
-            self._focus_entry_id is None
-            or marker.legend_entry_id == self._focus_entry_id
-        ):
+        if not self._focused_ids or marker.legend_entry_id in self._focused_ids:
             return _entry_color(marker.legend_entry_id), 1.0
         return QColor(150, 150, 150), 0.35
 
@@ -810,9 +807,12 @@ class DrawingsPanel(QDockWidget):
 
 
 class LegendModel(QAbstractItemModel):
+    focus_changed = pyqtSignal()
+
     def __init__(self, project: "Project"):
         super().__init__()
         self._project = project
+        self._soloed: set[int] = set()
         project.legend_reset.connect(self._on_reset)
         project.legend_entry_inserted.connect(self._on_entry_inserted)
         project.legend_entry_about_to_be_removed.connect(
@@ -828,19 +828,42 @@ class LegendModel(QAbstractItemModel):
         project.markers_changed.connect(self._on_markers_changed)
         project.active_page_changed.connect(self._on_markers_changed)
 
+    def soloed_ids(self) -> set[int]:
+        return set(self._soloed)
+
+    def toggle_solo(self, entry):
+        if entry is None or entry.id is None:
+            return
+        if entry.id in self._soloed:
+            self._soloed.discard(entry.id)
+        else:
+            self._soloed.add(entry.id)
+        row = self._project.legend_entries.index(entry)
+        idx = self.index(row, 0)
+        self.dataChanged.emit(idx, idx, [Qt.ItemDataRole.CheckStateRole])
+        self.focus_changed.emit()
+
     def _on_reset(self):
         self.beginResetModel()
+        self._soloed.clear()
         self.endResetModel()
+        self.focus_changed.emit()
 
     def _on_entry_inserted(self, row):
         self.beginInsertRows(QModelIndex(), row, row)
         self.endInsertRows()
 
     def _on_entry_about_to_be_removed(self, row):
+        entry = self._project.legend_entries[row]
+        self._removed_solo = entry.id in self._soloed
+        self._soloed.discard(entry.id)
         self.beginRemoveRows(QModelIndex(), row, row)
 
     def _on_entry_removed(self):
         self.endRemoveRows()
+        if getattr(self, "_removed_solo", False):
+            self.focus_changed.emit()
+        self._removed_solo = False
 
     def _on_sample_inserted(self, entry, row):
         parent = self.index(self._project.legend_entries.index(entry), 0)
@@ -920,14 +943,31 @@ class LegendModel(QAbstractItemModel):
                 return QIcon(obj.pixmap)
             if isinstance(obj, Sample) and obj.pixmap:
                 return QIcon(obj.pixmap)
+        if role == Qt.ItemDataRole.CheckStateRole and isinstance(obj, LegendEntry):
+            return (
+                Qt.CheckState.Checked
+                if obj.id in self._soloed
+                else Qt.CheckState.Unchecked
+            )
         if role == Qt.ItemDataRole.UserRole:
             return obj
         return None
 
+    def setData(self, index, value, role=Qt.ItemDataRole.EditRole):
+        if role == Qt.ItemDataRole.CheckStateRole and index.isValid():
+            obj = index.internalPointer()
+            if isinstance(obj, LegendEntry):
+                self.toggle_solo(obj)
+                return True
+        return False
+
     def flags(self, index):
         if not index.isValid():
             return Qt.ItemFlag.NoItemFlags
-        return Qt.ItemFlag.ItemIsEnabled | Qt.ItemFlag.ItemIsSelectable
+        flags = Qt.ItemFlag.ItemIsEnabled | Qt.ItemFlag.ItemIsSelectable
+        if isinstance(index.internalPointer(), LegendEntry):
+            flags |= Qt.ItemFlag.ItemIsUserCheckable
+        return flags
 
 
 class LegendPanel(QDockWidget):
@@ -1288,7 +1328,7 @@ class MainWindow(QMainWindow):
         self.viewer.escape_pressed.connect(self._controller.cancel_tool)
         self._controller.tool_changed.connect(self._update_marker_preview)
         self._project.active_legend_entry_changed.connect(self._update_marker_preview)
-        self._project.active_legend_entry_changed.connect(self._update_focus)
+        self.legend_panel._model.focus_changed.connect(self._update_focus)
 
         self._busy_dialog = BusyDialog(self)
         self._switcher = LegendSwitcher(controller)
@@ -1329,7 +1369,7 @@ class MainWindow(QMainWindow):
             ),
             ("Delete Zone", "Shift+D", lambda: start_delete_zone(self._controller)),
             None,
-            ("Focus", "F", self._update_focus, True),
+            ("Solo Active Entry", "F", self._toggle_solo_active),
         ]
 
         self._commands = []
@@ -1344,7 +1384,6 @@ class MainWindow(QMainWindow):
             if checkable:
                 action.setCheckable(True)
                 action.toggled.connect(run)
-                self._focus_action = action
             else:
                 action.triggered.connect(run)
             self._toolbar.addAction(action)
@@ -1371,11 +1410,10 @@ class MainWindow(QMainWindow):
         self._switcher.popup()
 
     def _update_focus(self, *args):
-        if self._focus_action.isChecked():
-            entry = self._project.active_legend_entry
-            self.viewer.set_focus_entry(entry.id if entry else None)
-        else:
-            self.viewer.set_focus_entry(None)
+        self.viewer.set_focused_ids(self.legend_panel._model.soloed_ids())
+
+    def _toggle_solo_active(self, *args):
+        self.legend_panel._model.toggle_solo(self._project.active_legend_entry)
 
     def _update_marker_preview(self, *args):
         name = self._controller.active_tool_name
