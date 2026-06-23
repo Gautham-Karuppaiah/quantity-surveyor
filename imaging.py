@@ -81,7 +81,6 @@ def render_page_bytes(doc: fitz.Document, page_index: int) -> bytes:
         .reshape(pix.height, pix.width, 3)
         .copy()
     )
-    img = np.clip(255 - (255 - img.astype(np.int32)) * 3, 0, 255).astype(np.uint8)
     _, buf = cv2.imencode(".png", cv2.cvtColor(img, cv2.COLOR_RGB2BGR))
     return buf.tobytes()
 
