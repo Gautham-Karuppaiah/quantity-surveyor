@@ -996,6 +996,23 @@ class LegendPanel(QDockWidget):
     def _on_remove(self):
         obj = self._selected_obj()
         if isinstance(obj, LegendEntry):
+            count = len(obj.markers)
+            msg = f"Remove legend entry “{obj.label}”?"
+            if count:
+                msg += f"\n\nThis also deletes its {count} placed marker(s). This cannot be undone."
+            else:
+                msg += "\n\nThis cannot be undone."
+            if (
+                QMessageBox.question(
+                    self,
+                    "Remove Legend Entry",
+                    msg,
+                    QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                    QMessageBox.StandardButton.No,
+                )
+                != QMessageBox.StandardButton.Yes
+            ):
+                return
             self._controller.dispatch(RemoveLegendEntry(obj))
         elif isinstance(obj, Sample):
             entry = self._tree.currentIndex().parent().data(Qt.ItemDataRole.UserRole)
