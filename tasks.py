@@ -25,8 +25,8 @@ from imaging import (
     remove_border,
     tight_crop,
     bgr_to_qpixmap,
-    render_page_bytes,
-    pixmap_from_bytes,
+    render_page_pixmap,
+    render_preview_bytes,
 )
 
 
@@ -50,8 +50,13 @@ def _zone_counts(page, entries: list) -> dict:
 
 
 def load_page(page: Page, session: Session) -> None:
-    session.refresh(page, ["image_data"])
-    page.pixmap = pixmap_from_bytes(page.image_data)
+    drawing = page.drawing
+    session.refresh(drawing, ["pdf_data"])
+    doc = fitz.open(stream=drawing.pdf_data, filetype="pdf")
+    try:
+        page.pixmap = render_page_pixmap(doc, page.page_number)
+    finally:
+        doc.close()
     _ = page.markers
     _ = page.zones
 
@@ -337,13 +342,21 @@ class ImportDrawing(AsyncTask):
         return self.path
 
     def run(self, payload, engine, progress):
+        with open(payload, "rb") as f:
+            pdf_bytes = f.read()
         doc = fitz.open(payload)
         total = len(doc)
         with Session(engine) as session:
-            drawing = Drawing(name=os.path.basename(payload))
+            drawing = Drawing(name=os.path.basename(payload), pdf_data=pdf_bytes)
             session.add(drawing)
             for i in range(total):
-                page = Page(page_number=i, image_data=render_page_bytes(doc, i))
+                rect = doc[i].rect
+                page = Page(
+                    page_number=i,
+                    preview_data=render_preview_bytes(doc, i),
+                    width_pt=rect.width,
+                    height_pt=rect.height,
+                )
                 drawing.pages.append(page)
                 progress(i + 1, total)
             session.flush()

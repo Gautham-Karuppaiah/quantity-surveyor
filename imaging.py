@@ -3,7 +3,8 @@ import fitz
 import numpy as np
 from PyQt6.QtGui import QPixmap, QImage
 
-DPI = 300
+DPI = 450
+PREVIEW_MAX_PX = 1600
 WHITE_THRESHOLD = 240
 
 
@@ -71,11 +72,23 @@ def thicken_lines(pixmap: QPixmap) -> QPixmap:
     return bgr_to_qpixmap(arr)
 
 
-def render_page_bytes(doc: fitz.Document, page_index: int) -> bytes:
+def render_page_pixmap(doc: fitz.Document, page_index: int, dpi: int = DPI) -> QPixmap:
     page = doc[page_index]
-    mat = fitz.Matrix(DPI / 72, DPI / 72)
+    mat = fitz.Matrix(dpi / 72, dpi / 72)
     fitz.TOOLS.set_aa_level(8)
     pix = page.get_pixmap(matrix=mat, alpha=False)
+    qimg = QImage(
+        pix.samples, pix.width, pix.height, pix.stride, QImage.Format.Format_RGB888
+    ).copy()
+    return QPixmap.fromImage(qimg)
+
+
+def render_preview_bytes(
+    doc: fitz.Document, page_index: int, max_px: int = PREVIEW_MAX_PX
+) -> bytes:
+    page = doc[page_index]
+    scale = max_px / max(page.rect.width, page.rect.height)
+    pix = page.get_pixmap(matrix=fitz.Matrix(scale, scale), alpha=False)
     img = (
         np.frombuffer(pix.samples, dtype=np.uint8)
         .reshape(pix.height, pix.width, 3)
