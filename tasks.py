@@ -25,7 +25,7 @@ from imaging import (
     remove_border,
     tight_crop,
     bgr_to_qpixmap,
-    render_page_pixmap,
+    render_page_bgr,
     render_preview_bytes,
 )
 
@@ -50,13 +50,8 @@ def _zone_counts(page, entries: list) -> dict:
 
 
 def load_page(page: Page, session: Session) -> None:
-    drawing = page.drawing
-    session.refresh(drawing, ["pdf_data"])
-    doc = fitz.open(stream=drawing.pdf_data, filetype="pdf")
-    try:
-        page.pixmap = render_page_pixmap(doc, page.page_number)
-    finally:
-        doc.close()
+    _ = page.drawing.pdf_data
+    _ = page.preview_data
     _ = page.markers
     _ = page.zones
 
@@ -628,9 +623,8 @@ class CountSymbols(AsyncTask):
     HUE_TOLERANCE = 12
     MIN_BLOB_AREA = 16
 
-    def __init__(self, page_id: int, page_bgr: np.ndarray, entry_ids: list[int]):
+    def __init__(self, page_id: int, entry_ids: list[int]):
         self._page_id = page_id
-        self._page_bgr = page_bgr
         self._entry_ids = entry_ids
 
     def prepare(self, project, session):
@@ -655,16 +649,18 @@ class CountSymbols(AsyncTask):
             manual_by_entry.setdefault(m.legend_entry_id, []).append(
                 (m.x, m.y, m.w, m.h)
             )
-        return (entries_data, manual_by_entry)
+        page = session.get(Page, self._page_id)
+        return (entries_data, manual_by_entry, page.drawing.pdf_data, page.page_number)
 
     def run(self, payload, engine, progress):
-        entries_data, manual_by_entry = payload
-        ph, pw = self._page_bgr.shape[:2]
+        entries_data, manual_by_entry, pdf_bytes, page_index = payload
+        page_bgr = render_page_bgr(pdf_bytes, page_index)
+        ph, pw = page_bgr.shape[:2]
         total = len(entries_data)
         results = []
         for i, (entry_id, samples) in enumerate(entries_data):
             manual_boxes = manual_by_entry.get(entry_id, [])
-            patches = self._color_patches(samples, self._page_bgr, pw, ph)
+            patches = self._color_patches(samples, page_bgr, pw, ph)
             all_boxes = []
             for image, mask in samples:
                 rotations = [image] + [

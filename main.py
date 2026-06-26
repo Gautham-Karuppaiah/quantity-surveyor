@@ -1,4 +1,5 @@
 import os
+import math
 import signal
 import sys
 from collections import deque
@@ -43,6 +44,7 @@ from PyQt6.QtWidgets import (
 from PyQt6.QtGui import (
     QAction,
     QPixmap,
+    QImage,
     QPen,
     QBrush,
     QColor,
@@ -62,6 +64,7 @@ from PyQt6.QtCore import (
     QAbstractItemModel,
     pyqtSignal,
     QThread,
+    QThreadPool,
     QEvent,
 )
 
@@ -80,7 +83,7 @@ from models import (
 from imaging import (
     qpixmap_to_bgr,
     bgr_to_qpixmap,
-    thicken_lines,
+    render_pdf_clip,
 )
 
 
@@ -106,6 +109,18 @@ from tasks import (
     TaskWorker,
     CountSymbols,
     _zone_counts,
+)
+from tiles import (
+    PX_PER_PT,
+    TILE,
+    PREFETCH,
+    level_for,
+    tile_rect,
+    tile_cache,
+    PageSource,
+    TileSignals,
+    TileWorker,
+    close_all,
 )
 
 
@@ -449,6 +464,8 @@ class AppController(QObject):
         self.set_tool(None)
 
     def shutdown(self):
+        QThreadPool.globalInstance().waitForDone(2000)
+        close_all()
         if self._session:
             self._session.commit()
             self._session.close()
@@ -471,8 +488,13 @@ class PDFViewer(QGraphicsView):
         self._scene = QGraphicsScene()
         self.setScene(self._scene)
         self.setCursor(Qt.CursorShape.OpenHandCursor)
-        self._page_item: QGraphicsPixmapItem | None = None
-        self._raw_pixmap: QPixmap | None = None
+        self.setViewportUpdateMode(QGraphicsView.ViewportUpdateMode.FullViewportUpdate)
+        self.setTransformationAnchor(QGraphicsView.ViewportAnchor.AnchorUnderMouse)
+        self._source: PageSource | None = None
+        self._base = QImage()
+        self._inflight: set = set()
+        self._tile_signals = TileSignals()
+        self._tile_signals.done.connect(self._tile_ready)
         self._rect_item: QGraphicsRectItem | None = None
         self._overlay_items: list[QGraphicsRectItem] = []
         self._markers: list = []
@@ -512,21 +534,65 @@ class PDFViewer(QGraphicsView):
         )
 
     def show_page(self, page):
-        self.load_pixmap(page.pixmap)
+        self.load_source(page)
         self.set_markers(page.markers)
         self.set_zones(page.zones)
 
-    def load_pixmap(self, pixmap: QPixmap):
+    def load_source(self, page):
         self._scene.clear()
         self._rect_item = None
         self._overlay_items = []
         self._zone_items = []
         self._poly_preview_items = []
         self._preview_item = None
-        self._raw_pixmap = pixmap
-        self._page_item = QGraphicsPixmapItem(thicken_lines(pixmap))
-        self._scene.addItem(self._page_item)
-        self.fitInView(self._page_item, Qt.AspectRatioMode.KeepAspectRatio)
+        self._inflight = set()
+        self._base = QImage()
+        self._base.loadFromData(page.preview_data)
+        drawing = page.drawing
+        self._source = PageSource(
+            page.id, drawing.id, page.page_number, drawing.pdf_data
+        )
+        self._scene.setSceneRect(0, 0, self._source.scene_w, self._source.scene_h)
+        self.fitInView(self._scene.sceneRect(), Qt.AspectRatioMode.KeepAspectRatio)
+        self.viewport().update()
+
+    def drawBackground(self, painter, rect):
+        src = self._source
+        if src is None:
+            return
+        if not self._base.isNull():
+            painter.drawImage(QRectF(0, 0, src.scene_w, src.scene_h), self._base)
+        level = level_for(self.transform().m11() * PX_PER_PT)
+        tp = TILE / level
+        ncols = math.ceil(src.page_w / tp)
+        nrows = math.ceil(src.page_h / tp)
+        visible = self.mapToScene(self.viewport().rect()).boundingRect()
+        c0 = max(0, int(visible.left() / PX_PER_PT / tp) - PREFETCH)
+        c1 = min(ncols - 1, int(visible.right() / PX_PER_PT / tp) + PREFETCH)
+        r0 = max(0, int(visible.top() / PX_PER_PT / tp) - PREFETCH)
+        r1 = min(nrows - 1, int(visible.bottom() / PX_PER_PT / tp) + PREFETCH)
+        for col in range(c0, c1 + 1):
+            for row in range(r0, r1 + 1):
+                key = (src.page_id, src.bg_on, level, col, row)
+                img = tile_cache.get(key)
+                if img is None:
+                    self._request(src, key)
+                else:
+                    painter.drawImage(
+                        tile_rect(src.page_w, src.page_h, level, col, row), img
+                    )
+
+    def _request(self, source, key):
+        if key in self._inflight:
+            return
+        self._inflight.add(key)
+        QThreadPool.globalInstance().start(TileWorker(source, key, self._tile_signals))
+
+    def _tile_ready(self, key, img):
+        self._inflight.discard(key)
+        if not img.isNull():
+            tile_cache.put(key, img)
+        self.viewport().update()
 
     def set_markers(self, markers: list):
         self._markers = markers
@@ -629,9 +695,20 @@ class PDFViewer(QGraphicsView):
         return None
 
     def crop(self, rect: QRectF) -> QPixmap:
-        if self._raw_pixmap is None:
+        src = self._source
+        if src is None:
             return QPixmap()
-        return self._raw_pixmap.copy(rect.toRect())
+        r = rect.normalized()
+        if r.width() < 1 or r.height() < 1:
+            return QPixmap()
+        return render_pdf_clip(
+            src.pdf_bytes,
+            src.page_index,
+            r.left() / PX_PER_PT,
+            r.top() / PX_PER_PT,
+            r.right() / PX_PER_PT,
+            r.bottom() / PX_PER_PT,
+        )
 
     def show_rect_preview(self, rect: QRectF):
         if self._rect_item is None:
@@ -1369,7 +1446,7 @@ class MainWindow(QMainWindow):
             ),
             ("Delete Zone", "Shift+D", lambda: start_delete_zone(self._controller)),
             None,
-            ("Solo Active Entry", "F", self._toggle_solo_active),
+            ("Background Actions", "F", self._toggle_solo_active),
         ]
 
         self._commands = []
@@ -1458,7 +1535,7 @@ class MainWindow(QMainWindow):
 
     def _dispatch_count(self):
         page = self._project.active_page
-        if page is None or page.pixmap is None:
+        if page is None:
             return
         entries = [
             e
@@ -1467,10 +1544,9 @@ class MainWindow(QMainWindow):
         ]
         if not entries:
             return
-        page_bgr = qpixmap_to_bgr(page.pixmap)
         entry_ids = [e.id for e in entries]
         self._controller.dispatch_async(
-            CountSymbols(page.id, page_bgr, entry_ids), "Counting symbols..."
+            CountSymbols(page.id, entry_ids), "Counting symbols..."
         )
 
     def _add_marker_mode(self):
