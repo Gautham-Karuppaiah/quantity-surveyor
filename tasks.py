@@ -27,6 +27,7 @@ from imaging import (
     bgr_to_qpixmap,
     render_page_bgr,
     render_preview_bytes,
+    remove_background,
 )
 
 
@@ -369,6 +370,22 @@ class ImportDrawing(AsyncTask):
             first_page = drawing.pages[0]
             load_page(first_page, session)
             project.active_page = first_page
+
+
+class RemoveBackground(AsyncTask):
+    def __init__(self, drawing_id: int):
+        self._drawing_id = drawing_id
+
+    def prepare(self, project, session):
+        drawing = session.get(Drawing, self._drawing_id)
+        return drawing.pdf_data
+
+    def run(self, payload, engine, progress):
+        return remove_background(payload)
+
+    def apply(self, project, session, result):
+        drawing = session.get(Drawing, self._drawing_id)
+        drawing.pdf_nobg_data = result
 
 
 class ExportProject(Task):

@@ -101,6 +101,7 @@ from tasks import (
     SwitchPage,
     SwitchDrawing,
     ImportDrawing,
+    RemoveBackground,
     ExportProject,
     AddMarker,
     DeleteMarker,
@@ -491,6 +492,8 @@ class PDFViewer(QGraphicsView):
         self.setViewportUpdateMode(QGraphicsView.ViewportUpdateMode.FullViewportUpdate)
         self.setTransformationAnchor(QGraphicsView.ViewportAnchor.AnchorUnderMouse)
         self._source: PageSource | None = None
+        self._page = None
+        self._bg_on = False
         self._base = QImage()
         self._inflight: set = set()
         self._tile_signals = TileSignals()
@@ -545,16 +548,30 @@ class PDFViewer(QGraphicsView):
         self._zone_items = []
         self._poly_preview_items = []
         self._preview_item = None
+        self._page = page
+        self._build_source(page)
+        self.fitInView(self._scene.sceneRect(), Qt.AspectRatioMode.KeepAspectRatio)
+        self.viewport().update()
+
+    def _build_source(self, page):
+        drawing = page.drawing
+        if self._bg_on and drawing.pdf_nobg_data is not None:
+            pdf_bytes, bg_on = drawing.pdf_nobg_data, True
+        else:
+            pdf_bytes, bg_on = drawing.pdf_data, False
         self._inflight = set()
         self._base = QImage()
         self._base.loadFromData(page.preview_data)
-        drawing = page.drawing
         self._source = PageSource(
-            page.id, drawing.id, page.page_number, drawing.pdf_data
+            page.id, drawing.id, page.page_number, pdf_bytes, bg_on
         )
         self._scene.setSceneRect(0, 0, self._source.scene_w, self._source.scene_h)
-        self.fitInView(self._scene.sceneRect(), Qt.AspectRatioMode.KeepAspectRatio)
-        self.viewport().update()
+
+    def set_bg(self, on):
+        self._bg_on = on
+        if self._page is not None:
+            self._build_source(self._page)
+            self.viewport().update()
 
     def drawBackground(self, painter, rect):
         src = self._source
@@ -1416,6 +1433,9 @@ class MainWindow(QMainWindow):
         self._import_queue: deque[str] = deque()
         controller.task_finished.connect(self._drain_import_queue)
 
+        self._pending_bg = False
+        controller.task_finished.connect(self._on_bg_ready)
+
         view_menu = self.menuBar().addMenu("View")
         for dock in self.findChildren(QDockWidget):
             view_menu.addAction(dock.toggleViewAction())
@@ -1446,7 +1466,8 @@ class MainWindow(QMainWindow):
             ),
             ("Delete Zone", "Shift+D", lambda: start_delete_zone(self._controller)),
             None,
-            ("Background Actions", "F", self._toggle_solo_active),
+            ("Remove Background", "B", self._toggle_background, True),
+            ("Solo Active Entry", "F", self._toggle_solo_active),
         ]
 
         self._commands = []
@@ -1491,6 +1512,27 @@ class MainWindow(QMainWindow):
 
     def _toggle_solo_active(self, *args):
         self.legend_panel._model.toggle_solo(self._project.active_legend_entry)
+
+    def _toggle_background(self, checked):
+        page = self._project.active_page
+        if page is None:
+            return
+        if not checked:
+            self.viewer.set_bg(False)
+            return
+        drawing = page.drawing
+        if drawing.pdf_nobg_data is not None:
+            self.viewer.set_bg(True)
+        else:
+            self._pending_bg = True
+            self._controller.dispatch_async(
+                RemoveBackground(drawing.id), "Removing background…"
+            )
+
+    def _on_bg_ready(self):
+        if self._pending_bg:
+            self._pending_bg = False
+            self.viewer.set_bg(True)
 
     def _update_marker_preview(self, *args):
         name = self._controller.active_tool_name

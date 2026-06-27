@@ -1,6 +1,10 @@
+from io import BytesIO
+
 import cv2
 import fitz
 import numpy as np
+import pikepdf
+from pikepdf import TokenFilter, TokenType
 from PyQt6.QtGui import QPixmap, QImage
 
 DPI = 450
@@ -133,3 +137,108 @@ def pixmap_from_bytes(data: bytes) -> QPixmap:
     pixmap = QPixmap()
     pixmap.loadFromData(data)
     return pixmap
+
+
+NUM = (TokenType.integer, TokenType.real)
+PATH_OPS = {b"m", b"l", b"c", b"v", b"y", b"re", b"h"}
+PAINT_OPS = {b"S", b"s", b"f", b"F", b"f*", b"B", b"B*", b"b", b"b*", b"n"}
+CLIP_OPS = {b"W", b"W*"}
+STROKE_PAINT = {b"S", b"s"}
+FILL_PAINT = {b"f", b"F", b"f*"}
+BOTH_PAINT = {b"B", b"B*", b"b", b"b*"}
+
+
+def is_grey(c):
+    if c is None:
+        return False
+    mx, mn = max(c), min(c)
+    return (mx - mn) <= 0.06 and 0.18 < mx < 0.97
+
+
+def fval(tok):
+    try:
+        return float(tok.raw_value)
+    except Exception:
+        return 0.0
+
+
+class GreyDrop(TokenFilter):
+    def __init__(self):
+        super().__init__()
+        self.stroke = None
+        self.fill = None
+        self.stack = []
+        self.run = []
+        self.path = []
+        self.is_clip = False
+
+    def nums(self, run):
+        return [fval(t) for t in run if t.type_ in NUM]
+
+    def handle_token(self, tok):
+        if tok.type_ != TokenType.word:
+            self.run.append(tok)
+            return []
+        op = tok.raw_value
+        run, self.run = self.run, []
+
+        if op in PATH_OPS:
+            self.path += run + [tok]
+            return []
+        if op in CLIP_OPS:
+            self.is_clip = True
+            self.path += run + [tok]
+            return []
+        if op in PAINT_OPS:
+            emit = self.path + run + [tok]
+            self.path = []
+            clip = self.is_clip
+            self.is_clip = False
+            if clip:
+                return emit
+            if op in STROKE_PAINT:
+                col = self.stroke
+            elif op in FILL_PAINT:
+                col = self.fill
+            elif op in BOTH_PAINT:
+                col = self.fill if is_grey(self.fill) else self.stroke
+            else:
+                col = None
+            if op == b"n" or is_grey(col):
+                return []
+            return emit
+
+        n = self.nums(run)
+        if op == b"RG" and len(n) >= 3:
+            self.stroke = tuple(n[-3:])
+        elif op == b"rg" and len(n) >= 3:
+            self.fill = tuple(n[-3:])
+        elif op == b"G" and n:
+            self.stroke = (n[-1],) * 3
+        elif op == b"g" and n:
+            self.fill = (n[-1],) * 3
+        elif op == b"K" and len(n) >= 4:
+            c, m, y, k = n[-4:]
+            self.stroke = tuple(min(1, (1 - x) * (1 - k)) for x in (c, m, y))
+        elif op == b"k" and len(n) >= 4:
+            c, m, y, k = n[-4:]
+            self.fill = tuple(min(1, (1 - x) * (1 - k)) for x in (c, m, y))
+        elif op == b"q":
+            self.stack.append((self.stroke, self.fill))
+        elif op == b"Q":
+            if self.stack:
+                self.stroke, self.fill = self.stack.pop()
+
+        flushed = self.path
+        self.path = []
+        self.is_clip = False
+        return flushed + run + [tok]
+
+
+def remove_background(pdf_bytes: bytes) -> bytes:
+    pdf = pikepdf.open(BytesIO(pdf_bytes))
+    for page in pdf.pages:
+        page.add_content_token_filter(GreyDrop())
+    out = BytesIO()
+    pdf.save(out)
+    return out.getvalue()
