@@ -9,13 +9,15 @@ Import PDF drawings, extract a legend, and count symbols across pages automatica
 ## Features
 
 - Import multi-page PDF drawings
+- Fast tile-based viewer - renders and caches only the visible region, so large sheets open instantly and pan smoothly
 - Auto-extract legend from drawings (OCR-based)
 - Manual and automatic marker placement
 - Template matching with color pre-filter for symbol counting
+- Background removal - drops grey vector linework at the PDF level, leaving symbols intact
 - Draw polygon or rectangle zones, get per-zone counts
 - Undo/redo for manual edits
 - Export counts to xlsx (rows per zone, columns per legend entry)
-- Project files saved as `.qsproj` (SQLite)
+- Project files saved as `.qsproj` (SQLite, storing the source PDFs)
 
 ## Install
 
@@ -36,7 +38,9 @@ python main.py
 ## Stack
 
 - PyQt6 - UI
-- PyMuPDF - PDF rendering
+- pypdfium2 - tiled display rendering (releases the GIL, so tiles render off the UI thread)
+- PyMuPDF - crop and full-page counting renders
+- pikepdf - vector background removal
 - OpenCV - template matching
 - EasyOCR + img2table - legend extraction
 - SQLAlchemy - project persistence
@@ -45,5 +49,4 @@ python main.py
 
 - Text filter: use OCR-detected text positions as an additional spatial pre-filter on match candidates
 - Parts-based matching for more accurate detection of multi-component symbols
-- LRU page cache to bound memory usage across large projects
 - Web port with collaborative markup

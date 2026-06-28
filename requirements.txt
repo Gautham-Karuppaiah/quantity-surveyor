@@ -1,5 +1,7 @@
 opencv-contrib-python==4.13.0.92
 PyMuPDF==1.27.2.3
+pypdfium2==4.30.0
+pikepdf==10.8.0
 numpy==2.4.4
 img2table[easyocr]==1.4.2
 easyocr==1.7.2
