@@ -4,7 +4,7 @@ PDF symbol counter for construction quantity takeoffs.
 
 Import PDF drawings, extract a legend, and count symbols across pages automatically. Draw zones to get per-zone counts. Export results to a spreadsheet.
 
-![screenshot placeholder]()
+![QS Automation main window](full.png)
 
 ## Features
 
