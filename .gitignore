@@ -6,6 +6,7 @@ __pycache__/
 *.qsproj-wal
 *.tmp
 *.pdf
+qsproj_backups/
 prof/
 .benchmarks/
 .pytest_cache/

@@ -501,7 +501,7 @@ class PDFViewer(QGraphicsView):
         self._pending = None
         self._settle_timer = QTimer(self)
         self._settle_timer.setSingleShot(True)
-        self._settle_timer.setInterval(120)
+        self._settle_timer.setInterval(400)
         self._settle_timer.timeout.connect(self._on_settle)
         self._tile_signals = TileSignals()
         self._tile_signals.done.connect(self._tile_ready)
@@ -625,7 +625,8 @@ class PDFViewer(QGraphicsView):
             return
         src, level = self._pending
         self._pending = None
-        if level != level_for(self.transform().m11() * PX_PER_PT):
+        cur = level_for(self.transform().m11() * PX_PER_PT)
+        if level != cur:
             return
         self._request_missing(src, level)
 
