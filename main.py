@@ -65,6 +65,7 @@ from PyQt6.QtCore import (
     pyqtSignal,
     QThread,
     QThreadPool,
+    QTimer,
     QEvent,
 )
 
@@ -496,6 +497,12 @@ class PDFViewer(QGraphicsView):
         self._bg_on = False
         self._base = QImage()
         self._inflight: set = set()
+        self._req_level = None
+        self._pending = None
+        self._settle_timer = QTimer(self)
+        self._settle_timer.setSingleShot(True)
+        self._settle_timer.setInterval(120)
+        self._settle_timer.timeout.connect(self._on_settle)
         self._tile_signals = TileSignals()
         self._tile_signals.done.connect(self._tile_ready)
         self._rect_item: QGraphicsRectItem | None = None
@@ -560,6 +567,9 @@ class PDFViewer(QGraphicsView):
         else:
             pdf_bytes, bg_on = drawing.pdf_data, False
         self._inflight = set()
+        self._req_level = None
+        self._pending = None
+        self._settle_timer.stop()
         self._base = QImage()
         self._base.loadFromData(page.preview_data)
         self._source = PageSource(
@@ -580,24 +590,72 @@ class PDFViewer(QGraphicsView):
         if not self._base.isNull():
             painter.drawImage(QRectF(0, 0, src.scene_w, src.scene_h), self._base)
         level = level_for(self.transform().m11() * PX_PER_PT)
-        tp = TILE / level
-        ncols = math.ceil(src.page_w / tp)
-        nrows = math.ceil(src.page_h / tp)
-        visible = self.mapToScene(self.viewport().rect()).boundingRect()
-        c0 = max(0, int(visible.left() / PX_PER_PT / tp) - PREFETCH)
-        c1 = min(ncols - 1, int(visible.right() / PX_PER_PT / tp) + PREFETCH)
-        r0 = max(0, int(visible.top() / PX_PER_PT / tp) - PREFETCH)
-        r1 = min(nrows - 1, int(visible.bottom() / PX_PER_PT / tp) + PREFETCH)
+        c0, c1, r0, r1 = self._visible_range(src, level, PREFETCH)
+        any_missing = False
         for col in range(c0, c1 + 1):
             for row in range(r0, r1 + 1):
                 key = (src.page_id, src.bg_on, level, col, row)
                 img = tile_cache.get(key)
-                if img is None:
-                    self._request(src, key)
-                else:
+                if img is not None:
                     painter.drawImage(
                         tile_rect(src.page_w, src.page_h, level, col, row), img
                     )
+                else:
+                    any_missing = True
+                    self._blit_ancestor(painter, src, level, col, row)
+        if not any_missing:
+            return
+        if level == self._req_level:
+            self._request_missing(src, level)
+        else:
+            self._pending = (src, level)
+            self._settle_timer.start()
+
+    def _request_missing(self, src, level):
+        self._req_level = level
+        c0, c1, r0, r1 = self._visible_range(src, level, PREFETCH)
+        for col in range(c0, c1 + 1):
+            for row in range(r0, r1 + 1):
+                key = (src.page_id, src.bg_on, level, col, row)
+                if tile_cache.get(key) is None:
+                    self._request(src, key)
+
+    def _on_settle(self):
+        if self._pending is None or self._source is None:
+            return
+        src, level = self._pending
+        self._pending = None
+        if level != level_for(self.transform().m11() * PX_PER_PT):
+            return
+        self._request_missing(src, level)
+
+    def _visible_range(self, src, level, prefetch):
+        tp = TILE / level
+        ncols = math.ceil(src.page_w / tp)
+        nrows = math.ceil(src.page_h / tp)
+        visible = self.mapToScene(self.viewport().rect()).boundingRect()
+        c0 = max(0, int(visible.left() / PX_PER_PT / tp) - prefetch)
+        c1 = min(ncols - 1, int(visible.right() / PX_PER_PT / tp) + prefetch)
+        r0 = max(0, int(visible.top() / PX_PER_PT / tp) - prefetch)
+        r1 = min(nrows - 1, int(visible.bottom() / PX_PER_PT / tp) + prefetch)
+        return c0, c1, r0, r1
+
+    def _blit_ancestor(self, painter, src, level, col, row):
+        target = tile_rect(src.page_w, src.page_h, level, col, row)
+        lv = level / 2
+        while lv >= 1:
+            step = int(level / lv)
+            acol, arow = col // step, row // step
+            img = tile_cache.get((src.page_id, src.bg_on, lv, acol, arow))
+            if img is not None:
+                painter.save()
+                painter.setClipRect(target, Qt.ClipOperation.IntersectClip)
+                painter.drawImage(
+                    tile_rect(src.page_w, src.page_h, lv, acol, arow), img
+                )
+                painter.restore()
+                return
+            lv /= 2
 
     def _request(self, source, key):
         if key in self._inflight:
