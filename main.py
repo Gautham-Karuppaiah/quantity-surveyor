@@ -72,7 +72,8 @@ from PyQt6.QtCore import (
     QEvent,
 )
 
-os.environ["QT_QPA_PLATFORMTHEME"] = "xdgdesktopportal"
+if sys.platform.startswith("linux"):
+    os.environ["QT_QPA_PLATFORMTHEME"] = "xdgdesktopportal"
 
 from models import (
     Base,
