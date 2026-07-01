@@ -63,6 +63,7 @@ class Page(Base):
     preview_data: Mapped[bytes] = mapped_column(LargeBinary, deferred=True)
     width_pt: Mapped[float] = mapped_column(default=0.0)
     height_pt: Mapped[float] = mapped_column(default=0.0)
+    finished_at: Mapped[datetime | None] = mapped_column(nullable=True)
     drawing: Mapped["Drawing"] = relationship(back_populates="pages")
     markers: Mapped[list["Marker"]] = relationship(
         back_populates="page", cascade="all, delete-orphan"

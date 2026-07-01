@@ -22,6 +22,7 @@ class Project(QObject):
     markers_changed = pyqtSignal()
     zones_changed = pyqtSignal()
     sections_changed = pyqtSignal()
+    pages_changed = pyqtSignal()
 
     MAX_RESIDENT_PAGES = 3
 
@@ -123,6 +124,9 @@ class Project(QObject):
 
     def notify_sections_changed(self):
         self.sections_changed.emit()
+
+    def notify_pages_changed(self):
+        self.pages_changed.emit()
 
     def notify_drawings_changed(self):
         self.drawings_changed.emit()

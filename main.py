@@ -27,6 +27,7 @@ from PyQt6.QtWidgets import (
     QTreeWidgetItem,
     QTreeView,
     QAbstractItemView,
+    QStyle,
     QWidget,
     QVBoxLayout,
     QHBoxLayout,
@@ -104,6 +105,7 @@ from tasks import (
     SwitchDrawing,
     RenameDrawing,
     RemoveDrawing,
+    TogglePageFinished,
     ImportDrawing,
     RemoveBackground,
     ExportProject,
@@ -121,6 +123,7 @@ from tasks import (
     CountSymbols,
     _section_counts,
     _section_groups,
+    _untracked_count,
 )
 from tiles import (
     PX_PER_PT,
@@ -1010,6 +1013,10 @@ class DrawingsPanel(QDockWidget):
         self._tree = QTreeWidget()
         self._tree.setHeaderHidden(True)
         self._tree.itemClicked.connect(self._on_click)
+        self._tree.itemChanged.connect(self._on_item_changed)
+        self._warn_icon = self.style().standardIcon(
+            QStyle.StandardPixmap.SP_MessageBoxWarning
+        )
 
         self._remove_btn = QPushButton("Remove")
         self._rename_btn = QPushButton("Rename")
@@ -1028,6 +1035,8 @@ class DrawingsPanel(QDockWidget):
         self._project.drawings_changed.connect(self._rebuild)
         self._project.active_page_changed.connect(self._rebuild)
         self._project.sections_changed.connect(self._rebuild)
+        self._project.markers_changed.connect(self._rebuild)
+        self._project.pages_changed.connect(self._rebuild)
         self._rebuild()
 
     def _add_boxes(self, parent_item, page):
@@ -1036,7 +1045,20 @@ class DrawingsPanel(QDockWidget):
             b_item.setData(0, Qt.ItemDataRole.UserRole, box)
             parent_item.addChild(b_item)
 
+    def _mark_page(self, item, page):
+        item.setData(0, Qt.ItemDataRole.UserRole + 1, page)
+        item.setFlags(item.flags() | Qt.ItemFlag.ItemIsUserCheckable)
+        item.setCheckState(
+            0,
+            Qt.CheckState.Checked if page.finished_at else Qt.CheckState.Unchecked,
+        )
+        untracked = _untracked_count(page)
+        if untracked:
+            item.setIcon(0, self._warn_icon)
+            item.setToolTip(0, f"{untracked} markers outside every area")
+
     def _rebuild(self):
+        self._tree.blockSignals(True)
         self._tree.clear()
         active_page = self._project.active_page
         for drawing in self._project.drawings:
@@ -1046,6 +1068,7 @@ class DrawingsPanel(QDockWidget):
                 for page in drawing.pages:
                     p_item = QTreeWidgetItem([f"Page {page.page_number + 1}"])
                     p_item.setData(0, Qt.ItemDataRole.UserRole, page)
+                    self._mark_page(p_item, page)
                     self._add_boxes(p_item, page)
                     d_item.addChild(p_item)
                 self._tree.addTopLevelItem(d_item)
@@ -1057,13 +1080,25 @@ class DrawingsPanel(QDockWidget):
                         self._tree.setCurrentItem(p_item)
             else:
                 if drawing.pages:
+                    self._mark_page(d_item, drawing.pages[0])
                     self._add_boxes(d_item, drawing.pages[0])
                 self._tree.addTopLevelItem(d_item)
                 d_item.setExpanded(True)
                 if drawing.pages and drawing.pages[0] is active_page:
                     self._tree.setCurrentItem(d_item)
+        self._tree.blockSignals(False)
+
+    def _on_item_changed(self, item, _column):
+        page = item.data(0, Qt.ItemDataRole.UserRole + 1)
+        if page is None:
+            return
+        want_finished = item.checkState(0) == Qt.CheckState.Checked
+        if want_finished != (page.finished_at is not None):
+            self._controller.dispatch(TogglePageFinished(page))
 
     def _on_click(self, item, _column):
+        if item is None:
+            return
         obj = item.data(0, Qt.ItemDataRole.UserRole)
         if isinstance(obj, Section):
             if obj.page is not None:
@@ -1705,27 +1740,6 @@ class SectionsPanel(QDockWidget):
         item = self._tree.currentItem()
         return item.data(0, Qt.ItemDataRole.UserRole) if item else None
 
-    def _boxes_under(self, section: Section) -> list:
-        boxes = []
-        stack = [section]
-        while stack:
-            s = stack.pop()
-            if s.is_box:
-                boxes.append(s)
-            stack.extend(s.children)
-        return boxes
-
-    def _glyph(self, section: Section) -> str:
-        if section.is_box:
-            return "✓" if section.finished_at else "○"
-        boxes = self._boxes_under(section)
-        finished = sum(1 for b in boxes if b.finished_at)
-        if not boxes or finished == 0:
-            return "○"
-        if finished == len(boxes):
-            return "✓"
-        return "◐"
-
     def _rebuild(self):
         tree = self._tree
         tree.clear()
@@ -1745,7 +1759,7 @@ class SectionsPanel(QDockWidget):
     def _section_item(self, section: Section) -> QTreeWidgetItem:
         if section.is_box:
             return self._box_item(section)
-        item = QTreeWidgetItem([f"{self._glyph(section)} {section.name or 'Section'}"])
+        item = QTreeWidgetItem([section.name or "Section"])
         item.setData(0, Qt.ItemDataRole.UserRole, section)
         for child in section.children:
             item.addChild(self._section_item(child))
@@ -1753,7 +1767,7 @@ class SectionsPanel(QDockWidget):
 
     def _box_item(self, box: Section) -> QTreeWidgetItem:
         page_no = box.page.page_number + 1 if box.page is not None else "?"
-        item = QTreeWidgetItem([f"{self._glyph(box)} Page {page_no}"])
+        item = QTreeWidgetItem([f"Page {page_no}"])
         item.setData(0, Qt.ItemDataRole.UserRole, box)
         return item
 
@@ -1779,6 +1793,102 @@ class SectionsPanel(QDockWidget):
             )
             if ok and name.strip():
                 self._controller.dispatch(RenameSection(section, name.strip()))
+
+
+def _page_label(page) -> str:
+    name = page.drawing.name if page.drawing is not None else "?"
+    return f"{name} — Page {page.page_number + 1}"
+
+
+class UntrackedBanner(QFrame):
+    dismissed = pyqtSignal()
+
+    def __init__(self):
+        super().__init__()
+        self.setStyleSheet(
+            "QFrame { background: #FFF4CE; border-bottom: 1px solid #E6B800; }"
+            "QLabel { border: none; color: #6B5900; }"
+        )
+        self._label = QLabel()
+        close = QPushButton("✕")
+        close.setFlat(True)
+        close.setFixedWidth(24)
+        close.clicked.connect(self.dismissed)
+        row = QHBoxLayout()
+        row.setContentsMargins(8, 4, 4, 4)
+        row.addWidget(self._label)
+        row.addStretch()
+        row.addWidget(close)
+        self.setLayout(row)
+        self.hide()
+
+    def show_for(self, count: int):
+        self._label.setText(
+            f"⚠ {count} marker{'s' if count != 1 else ''} outside every area — "
+            "excluded from the export. Draw a section around them to include them."
+        )
+        self.show()
+
+
+class ExportPreflightDialog(QDialog):
+    def __init__(self, controller, untracked, unfinished, empty, parent=None):
+        super().__init__(parent)
+        self.setWindowTitle("Review before export")
+        self.resize(460, 360)
+        self._controller = controller
+
+        tree = QTreeWidget()
+        tree.setHeaderHidden(True)
+        tree.itemDoubleClicked.connect(self._jump)
+        self._tree = tree
+
+        if untracked:
+            total = sum(n for _, n in untracked)
+            head = QTreeWidgetItem(
+                [f"⚠ {total} markers outside every area — excluded from the export"]
+            )
+            for page, n in untracked:
+                child = QTreeWidgetItem([f"{_page_label(page)}  ({n})"])
+                child.setData(0, Qt.ItemDataRole.UserRole, page)
+                head.addChild(child)
+            tree.addTopLevelItem(head)
+            head.setExpanded(True)
+        if unfinished:
+            head = QTreeWidgetItem(
+                [f"{len(unfinished)} pages have counts but aren't marked finished"]
+            )
+            for page in unfinished:
+                child = QTreeWidgetItem([_page_label(page)])
+                child.setData(0, Qt.ItemDataRole.UserRole, page)
+                head.addChild(child)
+            tree.addTopLevelItem(head)
+            head.setExpanded(True)
+        if empty:
+            head = QTreeWidgetItem([f"{len(empty)} pages have no counts"])
+            for page in empty:
+                child = QTreeWidgetItem([_page_label(page)])
+                child.setData(0, Qt.ItemDataRole.UserRole, page)
+                head.addChild(child)
+            tree.addTopLevelItem(head)
+            head.setExpanded(True)
+
+        buttons = QDialogButtonBox()
+        buttons.addButton("Export anyway", QDialogButtonBox.ButtonRole.AcceptRole)
+        buttons.addButton(QDialogButtonBox.StandardButton.Cancel)
+        buttons.accepted.connect(self.accept)
+        buttons.rejected.connect(self.reject)
+
+        layout = QVBoxLayout()
+        layout.addWidget(QLabel("Double-click a page to go fix it (cancels export)."))
+        layout.addWidget(tree)
+        layout.addWidget(buttons)
+        self.setLayout(layout)
+
+    def _jump(self, item, _column):
+        page = item.data(0, Qt.ItemDataRole.UserRole)
+        if page is not None:
+            self._controller.dispatch(SwitchPage(page))
+            self.reject()
 
 
 class LandingWindow(QMainWindow):
@@ -1894,7 +2004,17 @@ class MainWindow(QMainWindow):
         self.resize(1200, 900)
 
         self.viewer = PDFViewer()
-        self.setCentralWidget(self.viewer)
+        self._banner = UntrackedBanner()
+        self._banner.dismissed.connect(self._dismiss_banner)
+        self._banner_dismissed_page = None
+        central = QWidget()
+        central_layout = QVBoxLayout()
+        central_layout.setContentsMargins(0, 0, 0, 0)
+        central_layout.setSpacing(0)
+        central_layout.addWidget(self._banner)
+        central_layout.addWidget(self.viewer)
+        central.setLayout(central_layout)
+        self.setCentralWidget(central)
         self._controller.set_canvas(self.viewer)
 
         self.drawings_panel = DrawingsPanel(controller)
@@ -1903,6 +2023,7 @@ class MainWindow(QMainWindow):
         self.sections_panel = SectionsPanel(controller)
         self.addDockWidget(Qt.DockWidgetArea.LeftDockWidgetArea, self.sections_panel)
         self.tabifyDockWidget(self.drawings_panel, self.sections_panel)
+        self.drawings_panel.raise_()
 
         self.legend_panel = LegendPanel(controller)
         self.addDockWidget(Qt.DockWidgetArea.RightDockWidgetArea, self.legend_panel)
@@ -1918,6 +2039,8 @@ class MainWindow(QMainWindow):
                 self._project.active_page.markers if self._project.active_page else []
             )
         )
+        self._project.markers_changed.connect(self._update_untracked_banner)
+        self._project.sections_changed.connect(self._update_untracked_banner)
         self._project.zones_changed.connect(
             lambda: self.viewer.set_zones(
                 self._project.active_page.zones if self._project.active_page else []
@@ -2084,6 +2207,19 @@ class MainWindow(QMainWindow):
         if page:
             self.viewer.show_page(page)
         self._update_marker_preview()
+        self._update_untracked_banner()
+
+    def _dismiss_banner(self):
+        self._banner_dismissed_page = self._project.active_page
+        self._banner.hide()
+
+    def _update_untracked_banner(self):
+        page = self._project.active_page
+        count = _untracked_count(page) if page else 0
+        if count and page is not self._banner_dismissed_page:
+            self._banner.show_for(count)
+        else:
+            self._banner.hide()
 
     def _dispatch_count(self):
         page = self._project.active_page
@@ -2117,7 +2253,27 @@ class MainWindow(QMainWindow):
             return
         start_set_symbol(self._controller)
 
+    def _preflight(self):
+        untracked, unfinished, empty = [], [], []
+        for drawing in self._project.drawings:
+            for page in drawing.pages:
+                count = _untracked_count(page)
+                if count:
+                    untracked.append((page, count))
+                if not page.markers:
+                    empty.append(page)
+                elif page.finished_at is None:
+                    unfinished.append(page)
+        return untracked, unfinished, empty
+
     def _export(self):
+        untracked, unfinished, empty = self._preflight()
+        if untracked or unfinished:
+            dialog = ExportPreflightDialog(
+                self._controller, untracked, unfinished, empty, self
+            )
+            if dialog.exec() != QDialog.DialogCode.Accepted:
+                return
         path, _ = QFileDialog.getSaveFileName(
             self, "Export", "", "Excel Files (*.xlsx)"
         )

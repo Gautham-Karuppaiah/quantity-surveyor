@@ -1,6 +1,7 @@
 import os
 import json
 from collections import defaultdict
+from datetime import datetime
 
 import xlsxwriter
 from xlsxwriter.utility import xl_rowcol_to_cell
@@ -110,6 +111,21 @@ def _box_assignment(box) -> tuple:
     if parent.parent_id is None:
         return (parent.name, "")
     return (parent.parent.name, parent.name)
+
+
+def _untracked_count(page) -> int:
+    if not page.markers:
+        return 0
+    boxes = [s for s in page.sections if s.is_box]
+    if not boxes:
+        return len(page.markers)
+    contours = [np.array(s.points, dtype=np.float32).reshape(-1, 1, 2) for s in boxes]
+    n = 0
+    for marker in page.markers:
+        point = (marker.x + marker.w / 2, marker.y + marker.h / 2)
+        if not any(cv2.pointPolygonTest(c, point, False) >= 0 for c in contours):
+            n += 1
+    return n
 
 
 def load_page(page: Page, session: Session) -> None:
@@ -408,6 +424,18 @@ class RenameDrawing(Task):
 
     def notify(self, project):
         project.notify_drawings_changed()
+
+
+class TogglePageFinished(Task):
+    def __init__(self, page: Page):
+        self._page = page
+
+    def execute(self, project, session):
+        self._page.finished_at = None if self._page.finished_at else datetime.now()
+        session.flush()
+
+    def notify(self, project):
+        project.notify_pages_changed()
 
 
 class RemoveDrawing(Task):
