@@ -1,0 +1,5 @@
+# Optional: OCR-based legend auto-extraction (the "Load Legend" feature).
+# Pulls in torch/torchvision (multi-GB) — intentionally excluded from the
+# packaged Windows build. Install alongside requirements.txt to run from source.
+img2table[easyocr]==1.4.2
+easyocr==1.7.2

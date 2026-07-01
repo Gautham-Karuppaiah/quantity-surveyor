@@ -8,8 +8,6 @@ from xlsxwriter.utility import xl_rowcol_to_cell
 import cv2
 import fitz
 import numpy as np
-from img2table.document import Image as TableImage
-from img2table.ocr import EasyOCR
 from sqlalchemy import select
 from sqlalchemy.orm import Session, make_transient
 from PyQt6.QtCore import QObject, pyqtSignal
@@ -149,6 +147,9 @@ def load_page(page: Page, session: Session) -> None:
 
 
 def extract_legend_data(bgr: np.ndarray):
+    from img2table.document import Image as TableImage
+    from img2table.ocr import EasyOCR
+
     print(f"[legend] input image: {bgr.shape[1]}x{bgr.shape[0]}px")
     _, buf = cv2.imencode(".png", bgr)
     ocr = EasyOCR(lang=["en"])

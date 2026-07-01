@@ -2168,7 +2168,9 @@ class MainWindow(QMainWindow):
 
         toolbar_actions = [
             ("Import Drawing", "Ctrl+I", self._import_drawing),
-            ("Load Legend", "L", lambda: start_legend_select(self._controller)),
+            # OCR legend auto-extract disabled for packaging (pulls in torch/easyocr).
+            # Kept as dead code — re-add this action to restore. See start_legend_select / ExtractLegend.
+            # ("Load Legend", "L", lambda: start_legend_select(self._controller)),
             ("Add Entry", "E", lambda: start_add_legend_entry(self._controller, self)),
             ("Set Symbol", "S", self._set_symbol),
             ("Count", "C", self._dispatch_count),

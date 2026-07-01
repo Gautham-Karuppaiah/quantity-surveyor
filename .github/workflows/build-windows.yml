@@ -1,0 +1,48 @@
+name: build-windows
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt
+          pip install pyinstaller==6.11.1
+
+      - name: Build exe
+        run: >
+          pyinstaller --noconfirm --clean --onefile --windowed
+          --name QSAutomation
+          --collect-all pypdfium2
+          --exclude-module torch
+          --exclude-module torchvision
+          --exclude-module img2table
+          --exclude-module easyocr
+          --exclude-module scipy
+          --exclude-module matplotlib
+          --exclude-module tkinter
+          main.py
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: QSAutomation-windows
+          path: dist/QSAutomation.exe
+
+      - name: Attach to release
+        if: startsWith(github.ref, 'refs/tags/')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: dist/QSAutomation.exe

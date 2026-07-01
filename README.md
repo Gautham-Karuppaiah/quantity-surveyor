@@ -10,7 +10,6 @@ Import PDF drawings, extract a legend, and count symbols across pages automatica
 
 - Import multi-page PDF drawings
 - Fast tile-based viewer - renders and caches only the visible region, so large sheets open instantly and pan smoothly
-- Auto-extract legend from drawings (OCR-based)
 - Manual and automatic marker placement
 - Template matching with color pre-filter for symbol counting
 - Background removal - drops grey vector linework at the PDF level, leaving symbols intact
@@ -19,19 +18,18 @@ Import PDF drawings, extract a legend, and count symbols across pages automatica
 - Export counts to xlsx (rows per zone, columns per legend entry)
 - Project files saved as `.qsproj` (SQLite, storing the source PDFs)
 
-## Install
+## Download
 
-Requires Python 3.13.
+Windows: grab `QSAutomation.exe` from [releases](../../releases). Single file, no install.
+
+## Run from source
+
+Python 3.13.
 
 ```bash
 python -m venv venv
 source venv/bin/activate
 pip install -r requirements.txt
-```
-
-## Run
-
-```bash
 python main.py
 ```
 
@@ -42,7 +40,6 @@ python main.py
 - PyMuPDF - crop and full-page counting renders
 - pikepdf - vector background removal
 - OpenCV - template matching
-- EasyOCR + img2table - legend extraction
 - SQLAlchemy - project persistence
 
 ## Planned
