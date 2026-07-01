@@ -1138,6 +1138,10 @@ class ApplyCount(Command):
         project.mark_counted(self._page.id, self._entry_ids)
         project.notify_markers_changed()
 
+    def undo_notify(self, project):
+        project.mark_uncounted(self._page.id, self._entry_ids)
+        project.notify_markers_changed()
+
 
 class CountSymbols(AsyncTask):
     def __init__(self, page_id: int, entry_ids: list[int], bg_on: bool = False):

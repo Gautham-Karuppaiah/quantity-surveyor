@@ -533,7 +533,10 @@ class AppController(QObject):
             cmd.undo(self._project, self._session)
             page.redo_stack.append(cmd)
             self._session.commit()
-            cmd.notify(self._project)
+            if hasattr(cmd, "undo_notify"):
+                cmd.undo_notify(self._project)
+            else:
+                cmd.notify(self._project)
 
     def redo(self):
         page = self._project.active_page

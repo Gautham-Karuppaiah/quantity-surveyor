@@ -124,6 +124,10 @@ class Project(QObject):
         for entry_id in entry_ids:
             self._clean_counts.add((page_id, entry_id))
 
+    def mark_uncounted(self, page_id: int, entry_ids: list[int]):
+        for entry_id in entry_ids:
+            self._clean_counts.discard((page_id, entry_id))
+
     def invalidate_entry_counts(self, entry_id: int):
         self._clean_counts = {p for p in self._clean_counts if p[1] != entry_id}
 
