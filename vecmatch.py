@@ -12,8 +12,10 @@ CELL = 2.0
 POS_TOL = 2.0
 TH_TOL = 0.10
 OM_TOL = 0.10
-ACCEPT = 0.8
+ACCEPT = 1.0
 COL_Q = 12.0
+MAX_VOTERS = 12
+PRECISION = 0.9
 
 
 def qcol(c):
@@ -139,6 +141,10 @@ def build_template(segs):
         "size": size,
         "w": w,
         "h": h,
+        "bx0": min(exs) - cx,
+        "bx1": max(exs) - cx,
+        "by0": min(eys) - cy,
+        "by1": max(eys) - cy,
     }
 
 
@@ -191,6 +197,48 @@ def _verify(cx, cy, om, tmpl, posg, cell):
     return matched / tmpl["n"]
 
 
+def _footprint_count(cx, cy, om, tmpl, posg, cell):
+    bx0, bx1 = tmpl["bx0"] - POS_TOL, tmpl["bx1"] + POS_TOL
+    by0, by1 = tmpl["by0"] - POS_TOL, tmpl["by1"] + POS_TOL
+    R = math.hypot(max(abs(bx0), abs(bx1)), max(abs(by0), abs(by1)))
+    ca, sa = math.cos(-om), math.sin(-om)
+    gx0 = int((cx - R) // cell)
+    gx1 = int((cx + R) // cell)
+    gy0 = int((cy - R) // cell)
+    gy1 = int((cy + R) // cell)
+
+    cnt = 0
+    for gx in range(gx0, gx1 + 1):
+        for gy in range(gy0, gy1 + 1):
+            for _t, mx, my, th, L, _c in posg.get((gx, gy), ()):
+                hx = math.cos(th) * L / 2
+                hy = math.sin(th) * L / 2
+
+                ax = mx - hx
+                ay = my - hy
+                bx = mx + hx
+                by = my + hy
+
+                adx = ax - cx
+                ady = ay - cy
+                bdx = bx - cx
+                bdy = by - cy
+
+                aux = adx * ca - ady * sa
+                auy = adx * sa + ady * ca
+                bux = bdx * ca - bdy * sa
+                buy = bdx * sa + bdy * ca
+
+                if (
+                    bx0 <= aux <= bx1
+                    and by0 <= auy <= by1
+                    and bx0 <= bux <= bx1
+                    and by0 <= buy <= by1
+                ):
+                    cnt += 1
+    return cnt
+
+
 def _dominant_omega(votes):
     if not votes:
         return []
@@ -199,8 +247,10 @@ def _dominant_omega(votes):
     angs = [v[2] for v in order] + [v[2] + TAU for v in order]
     ext = order + order
     best_i, best_n = 0, 0
+    j = 0
     for i in range(n):
-        j = i
+        if j < i:
+            j = i
         while j < i + n and angs[j] - angs[i] <= OM_TOL:
             j += 1
         if j - i > best_n:
@@ -215,11 +265,17 @@ def build_page_index(page_segs):
 def match(page_index, tmpl, accept=ACCEPT):
     if tmpl["n"] < 2:
         return []
-    min_votes = max(3, int(0.4 * tmpl["n"]))
 
     vidx, posg = page_index
+
+    votes = tmpl["votes"]
+    if len(votes) > MAX_VOTERS:
+        votes = sorted(votes, key=lambda v: -v[0][1])[:MAX_VOTERS]
+
+    min_votes = max(3, int(0.4 * len(votes)))
+
     acc = defaultdict(list)
-    for (typ, Lq, col), th_i, ux, uy in tmpl["votes"]:
+    for (typ, Lq, col), th_i, ux, uy in votes:
         for dq in (-1, 0, 1):
             for mx, my, th_p in vidx.get((typ, Lq + dq, col), ()):
                 ca, sa = math.cos(th_p), math.sin(th_p)
@@ -249,6 +305,9 @@ def match(page_index, tmpl, accept=ACCEPT):
         )
         score = _verify(cx, cy, om, tmpl, posg, max(POS_TOL, CELL))
         if score >= accept:
+            sfoot = _footprint_count(cx, cy, om, tmpl, posg, max(POS_TOL, CELL))
+            if sfoot and score * tmpl["n"] / sfoot < PRECISION:
+                continue
             cand.append(
                 {"cx": cx, "cy": cy, "om": om, "score": score, "votes": len(grp)}
             )

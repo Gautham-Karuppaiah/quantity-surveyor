@@ -110,7 +110,6 @@ class LegendEntry(Base):
         self.image: np.ndarray | None = None
         self.mask: np.ndarray | None = None
         self.pixmap: QPixmap | None = None
-        self.dirty: bool = True
 
 
 class Sample(Base):

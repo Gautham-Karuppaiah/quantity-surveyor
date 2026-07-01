@@ -281,7 +281,7 @@ class SetLegendSample(AsyncTask):
         session.add(sample)
         session.flush()
         self._entry.samples.append(sample)
-        self._entry.dirty = True
+        project.invalidate_entry_counts(self._entry.id)
         project.notify_legend_sample_inserted(self._entry, len(self._entry.samples) - 1)
         project.notify_template_previewed(inside, edge)
 
@@ -332,7 +332,6 @@ class AddLegendEntryFromSample(AsyncTask):
         entry.image = clean
         entry.mask = mask
         entry.pixmap = bgr_to_qpixmap(clean)
-        entry.dirty = True
         sample = Sample(
             image_data=img_data,
             mask_data=mask_data,
@@ -364,6 +363,7 @@ class RemoveLegendEntry(Task):
         session.delete(self._entry)
         session.flush()
         project.legend_entries.remove(self._entry)
+        project.invalidate_entry_counts(self._entry.id)
 
     def notify(self, project):
         project.notify_legend_entry_removed()
@@ -384,7 +384,7 @@ class RemoveSample(Task):
         self._entry.samples.remove(self._sample)
         session.delete(self._sample)
         session.flush()
-        self._entry.dirty = True
+        project.invalidate_entry_counts(self._entry.id)
 
     def notify(self, project):
         project.notify_legend_sample_removed()
@@ -419,7 +419,6 @@ class LoadProject(Task):
                 np.frombuffer(entry.mask_data, np.uint8), cv2.IMREAD_GRAYSCALE
             )
             entry.pixmap = bgr_to_qpixmap(entry.image)
-            entry.dirty = True
             for sample in entry.samples:
                 sample.image = cv2.imdecode(
                     np.frombuffer(sample.image_data, np.uint8), cv2.IMREAD_COLOR
@@ -531,6 +530,8 @@ class RemoveDrawing(Task):
         session.delete(drawing)
         session.flush()
         evict_drawing(drawing_id, page_ids)
+        for pid in page_ids:
+            project.invalidate_page_counts(pid)
 
         if was_active and next_drawing is not None:
             idx = min(next_drawing.last_page_index, len(next_drawing.pages) - 1)
@@ -1134,9 +1135,7 @@ class ApplyCount(Command):
         session.flush()
 
     def notify(self, project):
-        for e in project.legend_entries:
-            if e.id in self._entry_ids:
-                e.dirty = False
+        project.mark_counted(self._page.id, self._entry_ids)
         project.notify_markers_changed()
 
 
@@ -1150,7 +1149,15 @@ class CountSymbols(AsyncTask):
         entries_data = []
         for entry_id in self._entry_ids:
             entry = session.get(LegendEntry, entry_id)
-            templates = [s.template_data for s in entry.samples if s.template_data]
+            templates = []
+            for s in entry.samples:
+                if not s.template_data:
+                    continue
+                img = cv2.imdecode(
+                    np.frombuffer(s.image_data, np.uint8), cv2.IMREAD_COLOR
+                )
+                sh, sw = img.shape[:2]
+                templates.append((s.template_data, sw, sh))
             entries_data.append((entry_id, templates))
         manual_by_entry = {}
         rows = (
@@ -1191,13 +1198,13 @@ class CountSymbols(AsyncTask):
         for i, (entry_id, templates) in enumerate(entries_data):
             manual_boxes = manual_by_entry.get(entry_id, [])
             all_boxes = []
-            for data in templates:
+            for data, sw, sh in templates:
                 tmpl_segs = vecmatch.deserialize(data)
                 if len(tmpl_segs) < 2:
                     continue
                 tmpl = vecmatch.build_template(tmpl_segs)
-                w = max(round(tmpl["w"] * scale), 1)
-                h = max(round(tmpl["h"] * scale), 1)
+                w = max(round(sw * 1.1), 1)
+                h = max(round(sh * 1.1), 1)
                 for hit in vecmatch.match(page_index_data, tmpl):
                     x1 = round(hit["cx"] * scale - w / 2)
                     y1 = round(hit["cy"] * scale - h / 2)

@@ -33,6 +33,7 @@ from PyQt6.QtWidgets import (
     QVBoxLayout,
     QHBoxLayout,
     QPushButton,
+    QCheckBox,
     QLabel,
     QMessageBox,
     QProgressBar,
@@ -2106,6 +2107,15 @@ class MainWindow(QMainWindow):
             Qt.DockWidgetArea.BottomDockWidgetArea, self.zone_counts_panel
         )
 
+        self._stats_label = QLabel("")
+        self._bg_checkbox = QCheckBox("Remove background")
+        self._bg_checkbox.setToolTip(
+            "Remove grey background (B). Symbol search runs on the view shown here."
+        )
+        self._bg_checkbox.toggled.connect(self._toggle_background)
+        self.statusBar().addWidget(self._stats_label)
+        self.statusBar().addPermanentWidget(self._bg_checkbox)
+
         self._project.active_page_changed.connect(self._on_active_page_changed)
         self._project.template_previewed.connect(self.viewer.flash_template)
         self._project.markers_changed.connect(
@@ -2140,8 +2150,11 @@ class MainWindow(QMainWindow):
         controller.task_finished.connect(self._drain_import_queue)
 
         self._pending_bg = False
-        self._bg_drawing_id = None
+        self._bg_by_page: dict[int, bool] = {}
         controller.task_finished.connect(self._on_bg_ready)
+
+        self._project.markers_changed.connect(self._update_status_stats)
+        self._project.sections_changed.connect(self._update_status_stats)
 
         view_menu = self.menuBar().addMenu("View")
         for dock in self.findChildren(QDockWidget):
@@ -2174,7 +2187,6 @@ class MainWindow(QMainWindow):
             ("Delete Zone", "Shift+D", lambda: start_delete_zone(self._controller)),
             ("Add Section", "A", lambda: start_draw_section(self._controller, self)),
             None,
-            ("Remove Background", "B", self._toggle_background, True),
             ("Solo Active Entry", "F", self._toggle_solo_active),
         ]
 
@@ -2192,8 +2204,6 @@ class MainWindow(QMainWindow):
                 action.toggled.connect(run)
             else:
                 action.triggered.connect(run)
-            if name == "Remove Background":
-                self._bg_action = action
             self._toolbar.addAction(action)
             self._commands.append(action)
 
@@ -2206,6 +2216,7 @@ class MainWindow(QMainWindow):
             ("Undo", "Ctrl+Z", self._controller.undo),
             ("Redo", "Ctrl+Y", self._controller.redo),
             ("Select Legend", "Q", self._open_switcher),
+            ("Remove Background", "B", lambda: self._bg_checkbox.toggle()),
         ]
         for name, shortcut, run in global_actions:
             action = QAction(name, self)
@@ -2227,6 +2238,8 @@ class MainWindow(QMainWindow):
         page = self._project.active_page
         if page is None:
             return
+        self._bg_by_page[page.id] = checked
+        self._project.invalidate_page_counts(page.id)
         if not checked:
             self.viewer.set_bg(False)
             return
@@ -2281,21 +2294,34 @@ class MainWindow(QMainWindow):
 
     def _on_active_page_changed(self):
         page = self._project.active_page
-        drawing_id = page.drawing.id if page else None
-        if drawing_id != self._bg_drawing_id:
-            self._bg_drawing_id = drawing_id
-            if self._bg_action.isChecked():
-                self._bg_action.setChecked(False)
+        want_bg = bool(page and self._bg_by_page.get(page.id, False))
+        self._bg_checkbox.blockSignals(True)
+        self._bg_checkbox.setChecked(want_bg)
+        self._bg_checkbox.blockSignals(False)
         if page:
+            self.viewer._bg_on = want_bg and page.drawing.pdf_nobg_data is not None
             self.viewer.show_page(page)
         else:
             self.viewer.clear()
         self._update_marker_preview()
         self._update_untracked_banner()
+        self._update_status_stats()
 
     def _dismiss_banner(self):
         self._banner_dismissed_page = self._project.active_page
         self._banner.hide()
+
+    def _update_status_stats(self):
+        page = self._project.active_page
+        if page is None:
+            self._stats_label.setText("")
+            return
+        total = len(page.markers)
+        untracked = _untracked_count(page)
+        text = f"{page.drawing.name} · p{page.page_number + 1} · {total} symbols"
+        if untracked:
+            text += f" · {untracked} untracked"
+        self._stats_label.setText(text)
 
     def _update_untracked_banner(self):
         page = self._project.active_page
@@ -2310,7 +2336,9 @@ class MainWindow(QMainWindow):
         if page is None:
             return
         entries = [
-            e for e in self._project.legend_entries if e.auto_count and e.samples
+            e
+            for e in self._project.legend_entries
+            if e.auto_count and e.samples and self._project.count_dirty(page.id, e.id)
         ]
         if not entries:
             return

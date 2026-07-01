@@ -36,6 +36,7 @@ class Project(QObject):
         self.drawings: list[Drawing] = []
         self.sections: list[Section] = []
         self._resident_pages: deque[Page] = deque()
+        self._clean_counts: set[tuple[int, int]] = set()
 
     @property
     def active_legend_entry(self):
@@ -115,6 +116,19 @@ class Project(QObject):
 
     def notify_template_previewed(self, inside, edge):
         self.template_previewed.emit(inside, edge)
+
+    def count_dirty(self, page_id: int, entry_id: int) -> bool:
+        return (page_id, entry_id) not in self._clean_counts
+
+    def mark_counted(self, page_id: int, entry_ids: list[int]):
+        for entry_id in entry_ids:
+            self._clean_counts.add((page_id, entry_id))
+
+    def invalidate_entry_counts(self, entry_id: int):
+        self._clean_counts = {p for p in self._clean_counts if p[1] != entry_id}
+
+    def invalidate_page_counts(self, page_id: int):
+        self._clean_counts = {p for p in self._clean_counts if p[0] != page_id}
 
     def add_section(self, section: Section):
         self.sections.append(section)
