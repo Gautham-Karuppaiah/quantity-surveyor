@@ -622,7 +622,7 @@ class ExportProject(Task):
                 page_groups[page.id] = {s.id: zs for s, zs in _section_groups(page)}
             return page_counts[page.id], page_groups[page.id]
 
-        floor_rows: dict = defaultdict(list)
+        floor_acc: dict = {}
         has_zones = False
         for box in boxes:
             if box.page is None:
@@ -630,16 +630,46 @@ class ExportProject(Task):
             building, floor = _box_assignment(box)
             if not building:
                 building = "Unassigned"
+            key = (building, floor)
+            fd = floor_acc.get(key)
+            if fd is None:
+                fd = {
+                    "zones": {},
+                    "zone_order": [],
+                    "unzoned": defaultdict(int),
+                    "unzoned_any": False,
+                    "has_zones": False,
+                }
+                floor_acc[key] = fd
             counts, groups = _page_data(box.page)
             zones = groups.get(box.id, [])
             for zone in zones:
-                cd = {e.id: counts.get(("zone", zone.id, e.id), 0) for e in entries}
-                floor_rows[(building, floor)].append((zone.name, cd))
                 has_zones = True
-            unzoned = {e.id: counts.get(("section", box.id, e.id), 0) for e in entries}
-            if not zones or any(unzoned.values()):
+                fd["has_zones"] = True
+                acc = fd["zones"].get(zone.name)
+                if acc is None:
+                    acc = defaultdict(int)
+                    fd["zones"][zone.name] = acc
+                    fd["zone_order"].append(zone.name)
+                for e in entries:
+                    acc[e.id] += counts.get(("zone", zone.id, e.id), 0)
+            box_unzoned = {
+                e.id: counts.get(("section", box.id, e.id), 0) for e in entries
+            }
+            if any(box_unzoned.values()):
+                fd["unzoned_any"] = True
+            for eid, v in box_unzoned.items():
+                fd["unzoned"][eid] += v
+
+        floor_rows: dict = defaultdict(list)
+        for (building, floor), fd in floor_acc.items():
+            for zone_name in fd["zone_order"]:
                 floor_rows[(building, floor)].append(
-                    ("(unzoned)" if zones else "", unzoned)
+                    (zone_name, dict(fd["zones"][zone_name]))
+                )
+            if not fd["has_zones"] or fd["unzoned_any"]:
+                floor_rows[(building, floor)].append(
+                    ("(unzoned)" if fd["has_zones"] else "", dict(fd["unzoned"]))
                 )
 
         def _child_groups(parent_id):
