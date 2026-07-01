@@ -7,15 +7,15 @@ import fitz
 TAU = 2 * math.pi
 
 QLEN = 1.0
-LTOL = 1.0
+LTOL = 2.0
 CELL = 2.0
-POS_TOL = 2.0
+POS_TOL = 0.5
 TH_TOL = 0.10
 OM_TOL = 0.10
-ACCEPT = 1.0
+ACCEPT = 0.9
 COL_Q = 12.0
-MAX_VOTERS = 12
-PRECISION = 0.9
+MAX_VOTERS = 24
+PRECISION = 0.85
 
 
 def qcol(c):
