@@ -3,6 +3,7 @@ import json
 from collections import defaultdict
 
 import xlsxwriter
+from xlsxwriter.utility import xl_rowcol_to_cell
 import cv2
 import fitz
 import numpy as np
@@ -100,6 +101,15 @@ def _section_counts(page) -> dict:
         key = (kind, region_id, marker.legend_entry_id)
         counts[key] = counts.get(key, 0) + 1
     return counts
+
+
+def _box_assignment(box) -> tuple:
+    parent = box.parent
+    if parent is None:
+        return ("", "")
+    if parent.parent_id is None:
+        return (parent.name, "")
+    return (parent.parent.name, parent.name)
 
 
 def load_page(page: Page, session: Session) -> None:
@@ -497,75 +507,169 @@ class ExportProject(Task):
 
     def execute(self, project, session):
         entries = session.scalars(select(LegendEntry).order_by(LegendEntry.id)).all()
-        drawings = session.scalars(select(Drawing).order_by(Drawing.id)).all()
+        sections = session.scalars(select(Section)).all()
+        boxes = [s for s in sections if s.geometry is not None]
 
-        rows = []
-        for drawing in drawings:
-            for page in drawing.pages:
-                if not page.zones:
-                    continue
-                counts = _zone_counts(page, [])
-                for zone in page.zones:
-                    rows.append(
-                        (
-                            drawing.name,
-                            f"Page {page.page_number + 1}",
-                            zone.name,
-                            zone.id,
-                            counts,
-                        )
-                    )
+        page_counts: dict = {}
+        page_groups: dict = {}
+
+        def _page_data(page):
+            if page.id not in page_counts:
+                page_counts[page.id] = _section_counts(page)
+                page_groups[page.id] = {s.id: zs for s, zs in _section_groups(page)}
+            return page_counts[page.id], page_groups[page.id]
+
+        floor_rows: dict = defaultdict(list)
+        has_zones = False
+        for box in boxes:
+            if box.page is None:
+                continue
+            building, floor = _box_assignment(box)
+            if not building:
+                building = "Unassigned"
+            counts, groups = _page_data(box.page)
+            zones = groups.get(box.id, [])
+            for zone in zones:
+                cd = {e.id: counts.get(("zone", zone.id, e.id), 0) for e in entries}
+                floor_rows[(building, floor)].append((zone.name, cd))
+                has_zones = True
+            unzoned = {e.id: counts.get(("section", box.id, e.id), 0) for e in entries}
+            if not zones or any(unzoned.values()):
+                floor_rows[(building, floor)].append(
+                    ("(unzoned)" if zones else "", unzoned)
+                )
+
+        def _child_groups(parent_id):
+            return [
+                s for s in sections if s.parent_id == parent_id and s.geometry is None
+            ]
+
+        building_order: list = []
+        for bg in [s for s in sections if s.parent_id is None and s.geometry is None]:
+            floors = []
+            if (bg.name, "") in floor_rows:
+                floors.append(("", floor_rows[(bg.name, "")]))
+            for fg in _child_groups(bg.id):
+                if (bg.name, fg.name) in floor_rows:
+                    floors.append((fg.name, floor_rows[(bg.name, fg.name)]))
+            if floors:
+                building_order.append((bg.name, floors))
+        unassigned = [
+            (f, rows) for (b, f), rows in floor_rows.items() if b == "Unassigned"
+        ]
+        if unassigned:
+            building_order.append(("Unassigned", unassigned))
 
         workbook = xlsxwriter.Workbook(self._output_path)
         ws = workbook.add_worksheet("Counts")
 
         header_fmt = workbook.add_format(
-            {"bold": True, "align": "center", "valign": "vcenter", "border": 1}
+            {
+                "bold": True,
+                "align": "center",
+                "valign": "vcenter",
+                "border": 1,
+                "bg_color": "#D9D9D9",
+            }
         )
         cell_fmt = workbook.add_format(
             {"align": "center", "valign": "vcenter", "border": 1}
         )
+        label_fmt = workbook.add_format({"valign": "vcenter", "border": 1})
+        sub_fmt = workbook.add_format(
+            {
+                "bold": True,
+                "align": "center",
+                "valign": "vcenter",
+                "border": 1,
+                "bg_color": "#F2F2F2",
+            }
+        )
+        sub_lbl = workbook.add_format(
+            {"bold": True, "valign": "vcenter", "border": 1, "bg_color": "#F2F2F2"}
+        )
+        grand_fmt = workbook.add_format(
+            {
+                "bold": True,
+                "align": "center",
+                "valign": "vcenter",
+                "border": 1,
+                "bg_color": "#BDD7EE",
+            }
+        )
+        grand_lbl = workbook.add_format(
+            {"bold": True, "valign": "vcenter", "border": 1, "bg_color": "#BDD7EE"}
+        )
 
-        for col, label in enumerate(
-            ["Drawing", "Page", "Zone"] + [e.label for e in entries]
-        ):
-            ws.write(0, col, label, header_fmt)
+        label_cols = ["AREA", "floor"] + (["zone"] if has_zones else [])
+        first_col = len(label_cols)
+        for c, label in enumerate(label_cols + [e.label for e in entries]):
+            ws.write(0, c, label, header_fmt)
 
-        for n, (_, _, zone_name, zone_id, counts) in enumerate(rows):
-            r = 1 + n
-            ws.write(r, 2, zone_name, cell_fmt)
-            for c, entry in enumerate(entries):
-                ws.write(r, 3 + c, counts.get((zone_id, entry.id), 0), cell_fmt)
+        row_vals: dict = {}
 
-        i = 0
-        while i < len(rows):
-            drawing_name = rows[i][0]
-            j = i + 1
-            while j < len(rows) and rows[j][0] == drawing_name:
-                j += 1
-            r_start, r_end = 1 + i, j
-            if r_start == r_end:
-                ws.write(r_start, 0, drawing_name, cell_fmt)
+        def write_leaf(r, building, floor, zone_label, cd):
+            ws.write(r, 0, building, label_fmt)
+            ws.write(r, 1, floor, label_fmt)
+            if has_zones:
+                ws.write(r, 2, zone_label, label_fmt)
+            for c, e in enumerate(entries):
+                v = cd.get(e.id, 0)
+                ws.write(r, first_col + c, v if v else "", cell_fmt)
+            row_vals[r] = cd
+
+        def write_total(r, label, source_rows, fmt, lbl_fmt):
+            ws.merge_range(r, 0, r, first_col - 1, label, lbl_fmt)
+            totals: dict = {}
+            for c, e in enumerate(entries):
+                col = first_col + c
+                cells = ",".join(xl_rowcol_to_cell(sr, col) for sr in source_rows)
+                val = sum(row_vals[sr].get(e.id, 0) for sr in source_rows)
+                ws.write_formula(r, col, f"=SUM({cells})", fmt, val)
+                totals[e.id] = val
+            row_vals[r] = totals
+
+        r = 1
+        building_reps: list = []
+        for building, floors in building_order:
+            floor_reps: list = []
+            for floor, rows in floors:
+                leaf_rows: list = []
+                for zone_label, cd in rows:
+                    write_leaf(r, building, floor, zone_label, cd)
+                    leaf_rows.append(r)
+                    r += 1
+                if len(leaf_rows) >= 2:
+                    write_total(
+                        r,
+                        f"{floor} TOTAL" if floor else "TOTAL",
+                        leaf_rows,
+                        sub_fmt,
+                        sub_lbl,
+                    )
+                    floor_reps.append(r)
+                    r += 1
+                else:
+                    floor_reps.append(leaf_rows[0])
+            if len(floor_reps) >= 2:
+                write_total(r, f"{building} TOTAL", floor_reps, sub_fmt, sub_lbl)
+                building_reps.append(r)
+                r += 1
             else:
-                ws.merge_range(r_start, 0, r_end, 0, drawing_name, cell_fmt)
-            i = j
+                building_reps.append(floor_reps[0])
 
-        i = 0
-        while i < len(rows):
-            page_label, drawing_name = rows[i][1], rows[i][0]
-            j = i + 1
-            while (
-                j < len(rows)
-                and rows[j][1] == page_label
-                and rows[j][0] == drawing_name
-            ):
-                j += 1
-            r_start, r_end = 1 + i, j
-            if r_start == r_end:
-                ws.write(r_start, 1, page_label, cell_fmt)
-            else:
-                ws.merge_range(r_start, 1, r_end, 1, page_label, cell_fmt)
-            i = j
+        if building_reps:
+            write_total(r, "GRAND TOTAL", building_reps, grand_fmt, grand_lbl)
+        else:
+            ws.merge_range(r, 0, r, first_col - 1, "GRAND TOTAL", grand_lbl)
+            for c in range(len(entries)):
+                ws.write(r, first_col + c, 0, grand_fmt)
+
+        ws.set_column(0, 0, 18)
+        ws.set_column(1, first_col - 1, 14)
+        if entries:
+            ws.set_column(first_col, first_col + len(entries) - 1, 12)
+        ws.freeze_panes(1, first_col)
 
         workbook.close()
 
