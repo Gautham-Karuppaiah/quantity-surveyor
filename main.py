@@ -390,6 +390,15 @@ def start_delete_marker(controller):
     controller.set_tool(PointGesture(on_click), name="delete_marker")
 
 
+def _rect_to_box(rect):
+    return (
+        round(rect.x()),
+        round(rect.y()),
+        round(rect.width()),
+        round(rect.height()),
+    )
+
+
 def start_set_symbol(controller):
     def on_complete(rect):
         entry = controller.project.active_legend_entry
@@ -397,7 +406,10 @@ def start_set_symbol(controller):
             return
         crop = controller.canvas.crop(rect)
         if not crop.isNull():
-            controller.dispatch(SetLegendSample(entry, qpixmap_to_bgr(crop)))
+            controller.dispatch_async(
+                SetLegendSample(entry, qpixmap_to_bgr(crop), _rect_to_box(rect)),
+                "Reading symbol...",
+            )
 
     controller.set_tool(RectGesture(on_complete=on_complete), name="set_symbol")
 
@@ -410,8 +422,11 @@ def start_add_legend_entry(controller, parent):
             return
         label, ok = QInputDialog.getText(parent, "New Entry", "Label:")
         if ok and label.strip():
-            controller.dispatch(
-                AddLegendEntryFromSample(label.strip(), qpixmap_to_bgr(crop))
+            controller.dispatch_async(
+                AddLegendEntryFromSample(
+                    label.strip(), qpixmap_to_bgr(crop), _rect_to_box(rect)
+                ),
+                "Reading symbol...",
             )
         controller.set_tool(None)
 

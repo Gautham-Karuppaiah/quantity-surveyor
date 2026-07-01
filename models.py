@@ -120,6 +120,9 @@ class Sample(Base):
     legend_entry_id: Mapped[int] = mapped_column(ForeignKey("legend_entries.id"))
     image_data: Mapped[bytes] = mapped_column(LargeBinary, deferred=True)
     mask_data: Mapped[bytes] = mapped_column(LargeBinary, deferred=True)
+    template_data: Mapped[bytes | None] = mapped_column(
+        LargeBinary, deferred=True, nullable=True
+    )
     legend_entry: Mapped["LegendEntry"] = relationship(back_populates="samples")
 
     def __init__(self, **kwargs):
