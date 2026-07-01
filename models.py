@@ -1,5 +1,6 @@
 import json
 from collections import deque
+from datetime import datetime
 
 import numpy as np
 from sqlalchemy import create_engine, select, func, LargeBinary, ForeignKey, event
@@ -68,6 +69,9 @@ class Page(Base):
     )
     zones: Mapped[list["Zone"]] = relationship(
         back_populates="page", cascade="all, delete-orphan"
+    )
+    sections: Mapped[list["Section"]] = relationship(
+        back_populates="page", cascade="all, delete-orphan", passive_deletes=True
     )
 
     def __init__(self, **kwargs):
@@ -165,6 +169,39 @@ class Zone(Base):
     @property
     def points(self) -> list:
         return json.loads(self.geometry)
+
+    @points.setter
+    def points(self, value: list):
+        self.geometry = json.dumps(value)
+
+
+class Section(Base):
+    __tablename__ = "sections"
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    parent_id: Mapped[int | None] = mapped_column(
+        ForeignKey("sections.id"), nullable=True
+    )
+    page_id: Mapped[int | None] = mapped_column(
+        ForeignKey("pages.id", ondelete="CASCADE"), nullable=True
+    )
+    name: Mapped[str]
+    geometry: Mapped[str | None] = mapped_column(nullable=True)
+    finished_at: Mapped[datetime | None] = mapped_column(nullable=True)
+
+    children: Mapped[list["Section"]] = relationship(back_populates="parent")
+    parent: Mapped["Section | None"] = relationship(
+        back_populates="children", remote_side="Section.id"
+    )
+    page: Mapped["Page | None"] = relationship(back_populates="sections")
+
+    @property
+    def is_box(self) -> bool:
+        return self.geometry is not None
+
+    @property
+    def points(self) -> list:
+        return json.loads(self.geometry) if self.geometry else []
 
     @points.setter
     def points(self, value: list):

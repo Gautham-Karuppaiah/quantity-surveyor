@@ -1,5 +1,6 @@
 import os
 import json
+from collections import defaultdict
 
 import xlsxwriter
 import cv2
@@ -19,6 +20,7 @@ from models import (
     Marker,
     ProjectState,
     Zone,
+    Section,
 )
 from imaging import (
     WHITE_THRESHOLD,
@@ -47,6 +49,56 @@ def _zone_counts(page, entries: list) -> dict:
             counts.setdefault(key, 0)
             if cv2.pointPolygonTest(contours[zone.id], (cx, cy), False) >= 0:
                 counts[key] += 1
+    return counts
+
+
+def _centroid(points) -> tuple:
+    pts = np.array(points, dtype=np.float32)
+    return (float(pts[:, 0].mean()), float(pts[:, 1].mean()))
+
+
+def _section_groups(page) -> list:
+    sections = [s for s in page.sections if s.is_box]
+    contours = {
+        s.id: np.array(s.points, dtype=np.float32).reshape(-1, 1, 2) for s in sections
+    }
+    groups = [(s, []) for s in sections]
+    for zone in page.zones:
+        point = _centroid(zone.points)
+        for section, zones in groups:
+            if cv2.pointPolygonTest(contours[section.id], point, False) >= 0:
+                zones.append(zone)
+                break
+    return groups
+
+
+def _section_counts(page) -> dict:
+    sections = [s for s in page.sections if s.is_box]
+    if not sections or not page.markers:
+        return {}
+    sec_contours = {
+        s.id: np.array(s.points, dtype=np.float32).reshape(-1, 1, 2) for s in sections
+    }
+    zone_contours = {
+        z.id: np.array(z.points, dtype=np.float32).reshape(-1, 1, 2) for z in page.zones
+    }
+    counts = {}
+    for marker in page.markers:
+        point = (marker.x + marker.w / 2, marker.y + marker.h / 2)
+        section = None
+        for s in sections:
+            if cv2.pointPolygonTest(sec_contours[s.id], point, False) >= 0:
+                section = s
+                break
+        if section is None:
+            continue
+        kind, region_id = "section", section.id
+        for zone in page.zones:
+            if cv2.pointPolygonTest(zone_contours[zone.id], point, False) >= 0:
+                kind, region_id = "zone", zone.id
+                break
+        key = (kind, region_id, marker.legend_entry_id)
+        counts[key] = counts.get(key, 0) + 1
     return counts
 
 
@@ -284,6 +336,11 @@ class LoadProject(Task):
             project.legend_entries.extend(legend_entries)
             project.notify_legend_reset()
 
+        sections = list(session.scalars(select(Section)))
+        if sections:
+            project.sections.extend(sections)
+            project.notify_sections_changed()
+
         state = session.scalar(select(ProjectState))
         if not state or state.last_opened_drawing_id is None:
             return
@@ -328,6 +385,52 @@ class SwitchDrawing(Task):
             load_page(page, session)
         self._drawing.last_page = page.page_number
         project.active_page = page
+
+
+class RenameDrawing(Task):
+    def __init__(self, drawing: "Drawing", name: str):
+        self._drawing = drawing
+        self._name = name
+
+    def execute(self, project, session):
+        self._drawing.name = self._name
+        session.flush()
+
+    def notify(self, project):
+        project.notify_drawings_changed()
+
+
+class RemoveDrawing(Task):
+    def __init__(self, drawing: "Drawing"):
+        self._drawing = drawing
+
+    def execute(self, project, session):
+        drawing = self._drawing
+        remaining = [d for d in project.drawings if d is not drawing]
+        was_active = project.active_drawing is drawing
+        next_drawing = remaining[0] if remaining else None
+
+        state = session.scalar(select(ProjectState))
+        if state and state.last_opened_drawing_id == drawing.id:
+            state.last_opened_drawing_id = next_drawing.id if next_drawing else None
+
+        project.drawings.remove(drawing)
+        if was_active:
+            project.active_page = None
+            project.active_drawing = None
+        session.delete(drawing)
+        session.flush()
+
+        if was_active and next_drawing is not None:
+            idx = min(next_drawing.last_page_index, len(next_drawing.pages) - 1)
+            page = next_drawing.pages[idx]
+            if page.pixmap is None:
+                load_page(page, session)
+            project.active_drawing = next_drawing
+            project.active_page = page
+
+    def notify(self, project):
+        project.notify_drawings_changed()
 
 
 class ImportDrawing(AsyncTask):
@@ -550,6 +653,204 @@ class DeleteZone(Command):
 
     def notify(self, project):
         project.notify_zones_changed()
+
+
+class AddSectionNode(Command):
+    def __init__(self, name: str, parent: Section | None = None):
+        self._parent = parent
+        self._section = Section(name=name)
+
+    def execute(self, project, session):
+        if self._parent is not None:
+            self._parent.children.append(self._section)
+        session.add(self._section)
+        session.flush()
+        project.sections.append(self._section)
+
+    def undo(self, project, session):
+        if self._parent is not None:
+            self._parent.children.remove(self._section)
+        project.sections.remove(self._section)
+        session.delete(self._section)
+        session.flush()
+        make_transient(self._section)
+        self._section.id = None
+
+    def notify(self, project):
+        project.notify_sections_changed()
+
+
+class AddSectionBox(Command):
+    def __init__(
+        self, page: Page, points: list, name: str = "", parent: Section | None = None
+    ):
+        self._page = page
+        self._parent = parent
+        self._section = Section(name=name, geometry=json.dumps(points))
+
+    def execute(self, project, session):
+        self._page.sections.append(self._section)
+        if self._parent is not None:
+            self._parent.children.append(self._section)
+        session.add(self._section)
+        session.flush()
+        project.sections.append(self._section)
+
+    def undo(self, project, session):
+        self._page.sections.remove(self._section)
+        if self._parent is not None:
+            self._parent.children.remove(self._section)
+        project.sections.remove(self._section)
+        session.delete(self._section)
+        session.flush()
+        make_transient(self._section)
+        self._section.id = None
+
+    def notify(self, project):
+        project.notify_sections_changed()
+
+
+class RenameSection(Task):
+    def __init__(self, section: Section, name: str):
+        self._section = section
+        self._name = name
+
+    def execute(self, project, session):
+        self._section.name = self._name
+        session.flush()
+
+    def notify(self, project):
+        project.notify_sections_changed()
+
+
+class AssignSection(Command):
+    def __init__(self, section: Section, parent: Section | None):
+        self._section = section
+        self._new_parent = parent
+        self._old_parent = None
+
+    def execute(self, project, session):
+        self._old_parent = self._section.parent
+        if self._old_parent is not None:
+            self._old_parent.children.remove(self._section)
+        if self._new_parent is not None:
+            self._new_parent.children.append(self._section)
+        else:
+            self._section.parent_id = None
+        session.flush()
+
+    def undo(self, project, session):
+        if self._new_parent is not None:
+            self._new_parent.children.remove(self._section)
+        if self._old_parent is not None:
+            self._old_parent.children.append(self._section)
+        else:
+            self._section.parent_id = None
+        session.flush()
+
+    def notify(self, project):
+        project.notify_sections_changed()
+
+
+class DeleteSection(Command):
+    def __init__(self, section: Section):
+        self._section = section
+        self._parent = None
+        self._page = None
+        self._children: list[Section] = []
+
+    def execute(self, project, session):
+        self._parent = self._section.parent
+        self._page = self._section.page
+        self._children = list(self._section.children)
+        for child in self._children:
+            self._section.children.remove(child)
+            if self._parent is not None:
+                self._parent.children.append(child)
+        if self._parent is not None:
+            self._parent.children.remove(self._section)
+        if self._page is not None:
+            self._page.sections.remove(self._section)
+        project.sections.remove(self._section)
+        session.delete(self._section)
+        session.flush()
+
+    def undo(self, project, session):
+        make_transient(self._section)
+        self._section.id = None
+        if self._page is not None:
+            self._page.sections.append(self._section)
+        if self._parent is not None:
+            self._parent.children.append(self._section)
+        for child in self._children:
+            if self._parent is not None:
+                self._parent.children.remove(child)
+            self._section.children.append(child)
+        session.add(self._section)
+        session.flush()
+        project.sections.append(self._section)
+
+    def notify(self, project):
+        project.notify_sections_changed()
+
+
+class AssignBoxToGroup(Command):
+    def __init__(self, box: Section, building: str, floor: str = ""):
+        self._box = box
+        self._building = building.strip()
+        self._floor = floor.strip()
+        self._old_parent: Section | None = None
+        self._created: list[Section] = []
+
+    def _siblings(self, project, parent):
+        if parent is not None:
+            return parent.children
+        return [s for s in project.sections if s.parent_id is None]
+
+    def _find_or_create(self, project, session, name, parent):
+        for s in self._siblings(project, parent):
+            if not s.is_box and s.name == name:
+                return s
+        node = Section(name=name)
+        if parent is not None:
+            parent.children.append(node)
+        session.add(node)
+        session.flush()
+        project.sections.append(node)
+        self._created.append(node)
+        return node
+
+    def execute(self, project, session):
+        self._old_parent = self._box.parent
+        self._created = []
+        target = self._find_or_create(project, session, self._building, None)
+        if self._floor:
+            target = self._find_or_create(project, session, self._floor, target)
+        if self._box.parent is not None:
+            self._box.parent.children.remove(self._box)
+        target.children.append(self._box)
+        session.flush()
+
+    def undo(self, project, session):
+        if self._box.parent is not None:
+            self._box.parent.children.remove(self._box)
+        if self._old_parent is not None:
+            self._old_parent.children.append(self._box)
+        else:
+            self._box.parent_id = None
+        for node in reversed(self._created):
+            if node.parent is not None:
+                node.parent.children.remove(node)
+            project.sections.remove(node)
+            session.delete(node)
+        session.flush()
+        for node in self._created:
+            make_transient(node)
+            node.id = None
+        self._created = []
+
+    def notify(self, project):
+        project.notify_sections_changed()
 
 
 class TaskWorker(QObject):

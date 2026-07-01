@@ -2,7 +2,7 @@ from collections import deque
 
 from PyQt6.QtCore import QObject, pyqtSignal
 
-from models import Drawing, Page, LegendEntry
+from models import Drawing, Page, LegendEntry, Section
 
 
 class Project(QObject):
@@ -21,6 +21,7 @@ class Project(QObject):
     drawings_changed = pyqtSignal()
     markers_changed = pyqtSignal()
     zones_changed = pyqtSignal()
+    sections_changed = pyqtSignal()
 
     MAX_RESIDENT_PAGES = 3
 
@@ -31,6 +32,7 @@ class Project(QObject):
         self._active_drawing: Drawing | None = None
         self._active_legend_entry: LegendEntry | None = None
         self.drawings: list[Drawing] = []
+        self.sections: list[Section] = []
         self._resident_pages: deque[Page] = deque()
 
     @property
@@ -109,8 +111,18 @@ class Project(QObject):
         self.legend_entry_renamed.emit(entry)
         self.legend_entries_changed.emit()
 
+    def add_section(self, section: Section):
+        self.sections.append(section)
+        self.sections_changed.emit()
+
     def notify_markers_changed(self):
         self.markers_changed.emit()
 
     def notify_zones_changed(self):
         self.zones_changed.emit()
+
+    def notify_sections_changed(self):
+        self.sections_changed.emit()
+
+    def notify_drawings_changed(self):
+        self.drawings_changed.emit()

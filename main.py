@@ -15,6 +15,7 @@ from PyQt6.QtWidgets import (
     QToolBar,
     QFileDialog,
     QGraphicsView,
+    QGraphicsItem,
     QGraphicsScene,
     QGraphicsPixmapItem,
     QGraphicsRectItem,
@@ -22,12 +23,10 @@ from PyQt6.QtWidgets import (
     QGraphicsPathItem,
     QGraphicsTextItem,
     QDockWidget,
-    QTableWidget,
-    QTableWidgetItem,
     QTreeWidget,
     QTreeWidgetItem,
     QTreeView,
-    QHeaderView,
+    QAbstractItemView,
     QWidget,
     QVBoxLayout,
     QHBoxLayout,
@@ -36,6 +35,7 @@ from PyQt6.QtWidgets import (
     QMessageBox,
     QProgressBar,
     QInputDialog,
+    QDialogButtonBox,
     QFrame,
     QDialog,
     QListWidget,
@@ -77,6 +77,7 @@ from models import (
     Page,
     LegendEntry,
     Sample,
+    Section,
     ProjectState,
     _make_engine,
     _init_project_state,
@@ -101,6 +102,8 @@ from tasks import (
     LoadProject,
     SwitchPage,
     SwitchDrawing,
+    RenameDrawing,
+    RemoveDrawing,
     ImportDrawing,
     RemoveBackground,
     ExportProject,
@@ -108,9 +111,16 @@ from tasks import (
     DeleteMarker,
     AddZone,
     DeleteZone,
+    AddSectionNode,
+    AddSectionBox,
+    RenameSection,
+    AssignSection,
+    AssignBoxToGroup,
+    DeleteSection,
     TaskWorker,
     CountSymbols,
-    _zone_counts,
+    _section_counts,
+    _section_groups,
 )
 from tiles import (
     PX_PER_PT,
@@ -263,6 +273,50 @@ def start_draw_zone_rect(controller, parent):
         controller.set_tool(None)
 
     controller.set_tool(RectGesture(on_complete=on_complete), name="draw_zone_rect")
+
+
+def _box_assignment(box) -> tuple[str, str]:
+    parent = box.parent
+    if parent is None:
+        return ("", "")
+    if parent.parent_id is None:
+        return (parent.name, "")
+    return (parent.parent.name, parent.name)
+
+
+def _box_group_label(box) -> str:
+    building, floor = _box_assignment(box)
+    if not building:
+        return "Unassigned"
+    return f"{building} / {floor}" if floor else building
+
+
+def edit_section(controller, box, parent_widget):
+    dialog = SectionEditDialog(controller, box, parent_widget)
+    if dialog.exec() != QDialog.DialogCode.Accepted:
+        return
+    building, floor = dialog.values()
+    if building and (building, floor) != _box_assignment(box):
+        controller.dispatch(AssignBoxToGroup(box, building, floor))
+
+
+def start_draw_section(controller, parent):
+    def on_complete(rect: QRectF):
+        page = controller.project.active_page
+        if not page:
+            return
+        points = [
+            [rect.left(), rect.top()],
+            [rect.right(), rect.top()],
+            [rect.right(), rect.bottom()],
+            [rect.left(), rect.bottom()],
+        ]
+        cmd = AddSectionBox(page, points)
+        controller.dispatch(cmd)
+        controller.set_tool(None)
+        edit_section(controller, cmd._section, parent)
+
+    controller.set_tool(RectGesture(on_complete=on_complete), name="draw_section")
 
 
 def start_delete_zone(controller):
@@ -510,6 +564,7 @@ class PDFViewer(QGraphicsView):
         self._markers: list = []
         self._focused_ids: set[int] = set()
         self._zone_items: list = []
+        self._section_items: list = []
         self._poly_preview_items: list = []
         self._pan_last = None
         self._active_tool = None
@@ -547,12 +602,14 @@ class PDFViewer(QGraphicsView):
         self.load_source(page)
         self.set_markers(page.markers)
         self.set_zones(page.zones)
+        self.set_sections(page.sections)
 
     def load_source(self, page):
         self._scene.clear()
         self._rect_item = None
         self._overlay_items = []
         self._zone_items = []
+        self._section_items = []
         self._poly_preview_items = []
         self._preview_item = None
         self._page = page
@@ -722,9 +779,38 @@ class PDFViewer(QGraphicsView):
             cy = sum(p[1] for p in zone.points) / len(zone.points)
             label = QGraphicsTextItem(zone.name)
             label.setDefaultTextColor(color)
+            label.setFlag(QGraphicsItem.GraphicsItemFlag.ItemIgnoresTransformations)
             label.setPos(cx, cy)
             self._scene.addItem(label)
             self._zone_items.append(label)
+
+    def set_sections(self, sections: list):
+        for item in self._section_items:
+            self._scene.removeItem(item)
+        self._section_items = []
+        color = QColor(70, 110, 240)
+        pen = QPen(color)
+        pen.setWidth(3)
+        pen.setCosmetic(True)
+        for section in sections:
+            pts = section.points
+            if not pts:
+                continue
+            poly = QPolygonF([QPointF(p[0], p[1]) for p in pts])
+            item = QGraphicsPolygonItem(poly)
+            item.setPen(pen)
+            item.setBrush(QBrush(Qt.BrushStyle.NoBrush))
+            item.setData(0, section.id)
+            self._scene.addItem(item)
+            self._section_items.append(item)
+            x = min(p[0] for p in pts)
+            y = min(p[1] for p in pts)
+            chip = QGraphicsTextItem(_box_group_label(section))
+            chip.setDefaultTextColor(color)
+            chip.setFlag(QGraphicsItem.GraphicsItemFlag.ItemIgnoresTransformations)
+            chip.setPos(x, y)
+            self._scene.addItem(chip)
+            self._section_items.append(chip)
 
     def zone_id_at(self, pos: QPointF) -> int | None:
         zones = set(self._zone_items)
@@ -924,10 +1010,31 @@ class DrawingsPanel(QDockWidget):
         self._tree = QTreeWidget()
         self._tree.setHeaderHidden(True)
         self._tree.itemClicked.connect(self._on_click)
-        self.setWidget(self._tree)
+
+        self._remove_btn = QPushButton("Remove")
+        self._rename_btn = QPushButton("Rename")
+        self._remove_btn.clicked.connect(self._on_remove)
+        self._rename_btn.clicked.connect(self._on_rename)
+        btn_row = QHBoxLayout()
+        btn_row.addWidget(self._remove_btn)
+        btn_row.addWidget(self._rename_btn)
+        layout = QVBoxLayout()
+        layout.addWidget(self._tree)
+        layout.addLayout(btn_row)
+        container = QWidget()
+        container.setLayout(layout)
+        self.setWidget(container)
+
         self._project.drawings_changed.connect(self._rebuild)
         self._project.active_page_changed.connect(self._rebuild)
+        self._project.sections_changed.connect(self._rebuild)
         self._rebuild()
+
+    def _add_boxes(self, parent_item, page):
+        for box in page.sections:
+            b_item = QTreeWidgetItem([f"▸ {_box_group_label(box)}"])
+            b_item.setData(0, Qt.ItemDataRole.UserRole, box)
+            parent_item.addChild(b_item)
 
     def _rebuild(self):
         self._tree.clear()
@@ -939,24 +1046,73 @@ class DrawingsPanel(QDockWidget):
                 for page in drawing.pages:
                     p_item = QTreeWidgetItem([f"Page {page.page_number + 1}"])
                     p_item.setData(0, Qt.ItemDataRole.UserRole, page)
+                    self._add_boxes(p_item, page)
                     d_item.addChild(p_item)
                 self._tree.addTopLevelItem(d_item)
                 d_item.setExpanded(True)
                 for i in range(d_item.childCount()):
                     p_item = d_item.child(i)
+                    p_item.setExpanded(True)
                     if p_item.data(0, Qt.ItemDataRole.UserRole) is active_page:
                         self._tree.setCurrentItem(p_item)
             else:
+                if drawing.pages:
+                    self._add_boxes(d_item, drawing.pages[0])
                 self._tree.addTopLevelItem(d_item)
+                d_item.setExpanded(True)
                 if drawing.pages and drawing.pages[0] is active_page:
                     self._tree.setCurrentItem(d_item)
 
     def _on_click(self, item, _column):
         obj = item.data(0, Qt.ItemDataRole.UserRole)
-        if isinstance(obj, Page):
+        if isinstance(obj, Section):
+            if obj.page is not None:
+                self._controller.dispatch(SwitchPage(obj.page))
+        elif isinstance(obj, Page):
             self._controller.dispatch(SwitchPage(obj))
         elif isinstance(obj, Drawing):
             self._controller.dispatch(SwitchDrawing(obj))
+
+    def _selected_drawing(self) -> "Drawing | None":
+        item = self._tree.currentItem()
+        if item is None:
+            return None
+        obj = item.data(0, Qt.ItemDataRole.UserRole)
+        if isinstance(obj, Section):
+            return obj.page.drawing if obj.page is not None else None
+        if isinstance(obj, Page):
+            return obj.drawing
+        if isinstance(obj, Drawing):
+            return obj
+        return None
+
+    def _on_rename(self):
+        drawing = self._selected_drawing()
+        if drawing is None:
+            return
+        name, ok = QInputDialog.getText(
+            self, "Rename Drawing", "Name:", text=drawing.name
+        )
+        if ok and name:
+            self._controller.dispatch(RenameDrawing(drawing, name))
+
+    def _on_remove(self):
+        drawing = self._selected_drawing()
+        if drawing is None:
+            return
+        if (
+            QMessageBox.question(
+                self,
+                "Remove Drawing",
+                f"Remove “{drawing.name}” and all its pages, counts, and sections?"
+                "\n\nThis cannot be undone.",
+                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                QMessageBox.StandardButton.No,
+            )
+            != QMessageBox.StandardButton.Yes
+        ):
+            return
+        self._controller.dispatch(RemoveDrawing(drawing))
 
 
 class LegendModel(QAbstractItemModel):
@@ -1309,35 +1465,320 @@ class LegendSwitcher(QWidget):
 
 class ZoneCountsPanel(QDockWidget):
     def __init__(self, controller: "AppController"):
-        super().__init__("Zone Counts")
+        super().__init__("Counts")
         self._project = controller.project
-        self._table = QTableWidget()
-        self._table.setEditTriggers(QTableWidget.EditTrigger.NoEditTriggers)
-        self._table.horizontalHeader().setSectionResizeMode(
-            QHeaderView.ResizeMode.ResizeToContents
-        )
-        self.setWidget(self._table)
+        self._tree = QTreeWidget()
+        self._tree.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
+        self.setWidget(self._tree)
         self._project.active_page_changed.connect(self._rebuild)
         self._project.markers_changed.connect(self._rebuild)
         self._project.zones_changed.connect(self._rebuild)
+        self._project.sections_changed.connect(self._rebuild)
         self._project.legend_entries_changed.connect(self._rebuild)
+        self._rebuild()
 
     def _rebuild(self):
+        self._tree.clear()
         page = self._project.active_page
         entries = self._project.legend_entries
-        zones = page.zones if page else []
-        self._table.clear()
-        self._table.setRowCount(len(zones))
-        self._table.setColumnCount(len(entries))
-        self._table.setHorizontalHeaderLabels([e.label for e in entries])
-        self._table.setVerticalHeaderLabels([z.name for z in zones])
-        if not zones or not entries or not page:
+        self._tree.setColumnCount(1 + len(entries))
+        self._tree.setHeaderLabels([""] + [e.label for e in entries])
+        if not page or not entries:
             return
-        counts = _zone_counts(page, entries)
-        for r, zone in enumerate(zones):
-            for c, entry in enumerate(entries):
-                val = counts.get((zone.id, entry.id), 0)
-                self._table.setItem(r, c, QTableWidgetItem(str(val)))
+        counts = _section_counts(page)
+        for section, zones in _section_groups(page):
+            total = {
+                e.id: counts.get(("section", section.id, e.id), 0) for e in entries
+            }
+            for zone in zones:
+                for e in entries:
+                    total[e.id] += counts.get(("zone", zone.id, e.id), 0)
+            s_item = QTreeWidgetItem(
+                [_box_group_label(section)] + [str(total[e.id]) for e in entries]
+            )
+            for zone in zones:
+                s_item.addChild(
+                    QTreeWidgetItem(
+                        [zone.name]
+                        + [str(counts.get(("zone", zone.id, e.id), 0)) for e in entries]
+                    )
+                )
+            if zones and any(
+                counts.get(("section", section.id, e.id), 0) for e in entries
+            ):
+                s_item.addChild(
+                    QTreeWidgetItem(
+                        ["(unzoned)"]
+                        + [
+                            str(counts.get(("section", section.id, e.id), 0))
+                            for e in entries
+                        ]
+                    )
+                )
+            self._tree.addTopLevelItem(s_item)
+            s_item.setExpanded(True)
+
+
+class SectionEditDialog(QDialog):
+    def __init__(self, controller: "AppController", box, parent=None):
+        super().__init__(parent)
+        self.setWindowTitle("Assign Section")
+        self._controller = controller
+        self._project = controller.project
+
+        self._buildings = QListWidget()
+        self._floors = QListWidget()
+        for listw in (self._buildings, self._floors):
+            listw.setEditTriggers(
+                QAbstractItemView.EditTrigger.DoubleClicked
+                | QAbstractItemView.EditTrigger.EditKeyPressed
+            )
+            listw.itemChanged.connect(self._on_renamed)
+        self._buildings.currentItemChanged.connect(self._on_building_changed)
+
+        new_b = QPushButton("New Building…")
+        new_f = QPushButton("New Floor…")
+        new_b.clicked.connect(self._new_building)
+        new_f.clicked.connect(self._new_floor)
+
+        cols = QHBoxLayout()
+        cols.addLayout(self._column("Building", self._buildings, new_b))
+        cols.addLayout(self._column("Floor", self._floors, new_f))
+
+        buttons = QDialogButtonBox(
+            QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel
+        )
+        buttons.accepted.connect(self.accept)
+        buttons.rejected.connect(self.reject)
+
+        layout = QVBoxLayout()
+        layout.addLayout(cols)
+        layout.addWidget(buttons)
+        self.setLayout(layout)
+
+        self._load_buildings()
+        building, floor = _box_assignment(box)
+        if building:
+            self._select(self._buildings, building)
+            if floor:
+                self._select(self._floors, floor)
+
+    def _column(self, title, listw, new_btn):
+        col = QVBoxLayout()
+        col.addWidget(QLabel(title))
+        col.addWidget(listw)
+        col.addWidget(new_btn)
+        return col
+
+    def _add_item(self, listw, name, node=None):
+        item = QListWidgetItem(name)
+        item.setFlags(item.flags() | Qt.ItemFlag.ItemIsEditable)
+        item.setData(Qt.ItemDataRole.UserRole, node)
+        listw.blockSignals(True)
+        listw.addItem(item)
+        listw.blockSignals(False)
+
+    def _clear(self, listw):
+        listw.blockSignals(True)
+        listw.clear()
+        listw.blockSignals(False)
+
+    def _groups(self, parent) -> list:
+        if parent is None:
+            return [
+                s
+                for s in self._project.sections
+                if s.parent_id is None and not s.is_box
+            ]
+        return [c for c in parent.children if not c.is_box]
+
+    def _node(self, parent, name):
+        for s in self._groups(parent):
+            if s.name == name:
+                return s
+        return None
+
+    def _current(self, listw) -> str:
+        item = listw.currentItem()
+        return item.text() if item is not None else ""
+
+    def _select(self, listw, name):
+        items = listw.findItems(name, Qt.MatchFlag.MatchExactly)
+        if items:
+            listw.setCurrentItem(items[0])
+
+    def _load_buildings(self):
+        self._clear(self._buildings)
+        for s in self._groups(None):
+            self._add_item(self._buildings, s.name, s)
+
+    def _on_building_changed(self, *_):
+        self._clear(self._floors)
+        node = self._node(None, self._current(self._buildings))
+        if node is not None:
+            for f in self._groups(node):
+                self._add_item(self._floors, f.name, f)
+
+    def _new_building(self):
+        name, ok = QInputDialog.getText(self, "New Building", "Name:")
+        name = name.strip() if ok else ""
+        if not name:
+            return
+        if not self._buildings.findItems(name, Qt.MatchFlag.MatchExactly):
+            self._add_item(self._buildings, name)
+        self._select(self._buildings, name)
+
+    def _new_floor(self):
+        if self._current(self._buildings) == "":
+            QMessageBox.information(
+                self, "Pick a Building", "Select or create a building first."
+            )
+            return
+        name, ok = QInputDialog.getText(self, "New Floor", "Name:")
+        name = name.strip() if ok else ""
+        if not name:
+            return
+        if not self._floors.findItems(name, Qt.MatchFlag.MatchExactly):
+            self._add_item(self._floors, name)
+        self._select(self._floors, name)
+
+    def _on_renamed(self, item):
+        node = item.data(Qt.ItemDataRole.UserRole)
+        listw = item.listWidget()
+        new = item.text().strip()
+        if node is None:
+            if new != item.text():
+                listw.blockSignals(True)
+                item.setText(new)
+                listw.blockSignals(False)
+            return
+        if new == node.name:
+            return
+        dup = any(
+            listw.item(i) is not item and listw.item(i).text() == new
+            for i in range(listw.count())
+        )
+        if not new or dup:
+            listw.blockSignals(True)
+            item.setText(node.name)
+            listw.blockSignals(False)
+            return
+        self._controller.dispatch(RenameSection(node, new))
+
+    def values(self) -> tuple[str, str]:
+        return (
+            self._current(self._buildings),
+            self._current(self._floors),
+        )
+
+
+class SectionsPanel(QDockWidget):
+    def __init__(self, controller: "AppController"):
+        super().__init__("Sections")
+        self._controller = controller
+        self._project = controller.project
+
+        self._tree = QTreeWidget()
+        self._tree.setHeaderHidden(True)
+        self._tree.itemClicked.connect(self._on_click)
+
+        self._remove_btn = QPushButton("Remove")
+        self._edit_btn = QPushButton("Edit…")
+        self._remove_btn.clicked.connect(self._on_remove)
+        self._edit_btn.clicked.connect(self._on_edit)
+
+        btn_row = QHBoxLayout()
+        btn_row.addWidget(self._remove_btn)
+        btn_row.addWidget(self._edit_btn)
+
+        layout = QVBoxLayout()
+        layout.addWidget(self._tree)
+        layout.addLayout(btn_row)
+        container = QWidget()
+        container.setLayout(layout)
+        self.setWidget(container)
+
+        self._project.sections_changed.connect(self._rebuild)
+        self._rebuild()
+
+    def _selected(self) -> "Section | None":
+        item = self._tree.currentItem()
+        return item.data(0, Qt.ItemDataRole.UserRole) if item else None
+
+    def _boxes_under(self, section: Section) -> list:
+        boxes = []
+        stack = [section]
+        while stack:
+            s = stack.pop()
+            if s.is_box:
+                boxes.append(s)
+            stack.extend(s.children)
+        return boxes
+
+    def _glyph(self, section: Section) -> str:
+        if section.is_box:
+            return "✓" if section.finished_at else "○"
+        boxes = self._boxes_under(section)
+        finished = sum(1 for b in boxes if b.finished_at)
+        if not boxes or finished == 0:
+            return "○"
+        if finished == len(boxes):
+            return "✓"
+        return "◐"
+
+    def _rebuild(self):
+        tree = self._tree
+        tree.clear()
+        for section in self._project.sections:
+            if section.parent_id is None and not section.is_box:
+                tree.addTopLevelItem(self._section_item(section))
+        unassigned = [
+            s for s in self._project.sections if s.parent_id is None and s.is_box
+        ]
+        if unassigned:
+            bucket = QTreeWidgetItem(["Unassigned"])
+            for box in unassigned:
+                bucket.addChild(self._box_item(box))
+            tree.addTopLevelItem(bucket)
+        tree.expandAll()
+
+    def _section_item(self, section: Section) -> QTreeWidgetItem:
+        if section.is_box:
+            return self._box_item(section)
+        item = QTreeWidgetItem([f"{self._glyph(section)} {section.name or 'Section'}"])
+        item.setData(0, Qt.ItemDataRole.UserRole, section)
+        for child in section.children:
+            item.addChild(self._section_item(child))
+        return item
+
+    def _box_item(self, box: Section) -> QTreeWidgetItem:
+        page_no = box.page.page_number + 1 if box.page is not None else "?"
+        item = QTreeWidgetItem([f"{self._glyph(box)} Page {page_no}"])
+        item.setData(0, Qt.ItemDataRole.UserRole, box)
+        return item
+
+    def _on_click(self, item, _column):
+        obj = item.data(0, Qt.ItemDataRole.UserRole)
+        if isinstance(obj, Section) and obj.is_box and obj.page is not None:
+            self._controller.dispatch(SwitchPage(obj.page))
+
+    def _on_remove(self):
+        section = self._selected()
+        if section is not None:
+            self._controller.dispatch(DeleteSection(section))
+
+    def _on_edit(self):
+        section = self._selected()
+        if section is None:
+            return
+        if section.is_box:
+            edit_section(self._controller, section, self)
+        else:
+            name, ok = QInputDialog.getText(
+                self, "Rename", "Name:", text=section.name or ""
+            )
+            if ok and name.strip():
+                self._controller.dispatch(RenameSection(section, name.strip()))
 
 
 class LandingWindow(QMainWindow):
@@ -1459,6 +1900,10 @@ class MainWindow(QMainWindow):
         self.drawings_panel = DrawingsPanel(controller)
         self.addDockWidget(Qt.DockWidgetArea.LeftDockWidgetArea, self.drawings_panel)
 
+        self.sections_panel = SectionsPanel(controller)
+        self.addDockWidget(Qt.DockWidgetArea.LeftDockWidgetArea, self.sections_panel)
+        self.tabifyDockWidget(self.drawings_panel, self.sections_panel)
+
         self.legend_panel = LegendPanel(controller)
         self.addDockWidget(Qt.DockWidgetArea.RightDockWidgetArea, self.legend_panel)
 
@@ -1476,6 +1921,11 @@ class MainWindow(QMainWindow):
         self._project.zones_changed.connect(
             lambda: self.viewer.set_zones(
                 self._project.active_page.zones if self._project.active_page else []
+            )
+        )
+        self._project.sections_changed.connect(
+            lambda: self.viewer.set_sections(
+                self._project.active_page.sections if self._project.active_page else []
             )
         )
         self.viewer.escape_pressed.connect(self._controller.cancel_tool)
@@ -1524,6 +1974,7 @@ class MainWindow(QMainWindow):
                 lambda: start_draw_zone_rect(self._controller, self),
             ),
             ("Delete Zone", "Shift+D", lambda: start_delete_zone(self._controller)),
+            ("Add Section", "A", lambda: start_draw_section(self._controller, self)),
             None,
             ("Remove Background", "B", self._toggle_background, True),
             ("Solo Active Entry", "F", self._toggle_solo_active),
