@@ -35,18 +35,17 @@ from imaging import (
     remove_background,
 )
 import vecmatch
+from tiles import evict_drawing, segments_for
 
 
-def _bake_template(pdf_bytes, page_index, box) -> bytes | None:
+def _bake_template(drawing_id, pdf_bytes, page_index, box, bg=False):
     x, y, w, h = box
-    doc = fitz.open(stream=pdf_bytes, filetype="pdf")
-    segs = vecmatch.extract_segments(doc[page_index])
+    segs = segments_for(drawing_id, page_index, pdf_bytes, bg)
     scale = 72.0 / DPI
     box_pt = (x * scale, y * scale, (x + w) * scale, (y + h) * scale)
-    tmpl_segs = vecmatch.segments_in_box(segs, box_pt)
-    if len(tmpl_segs) < 2:
-        return None
-    return vecmatch.serialize(tmpl_segs)
+    inside, edge = vecmatch.segments_in_box_split(segs, box_pt)
+    data = vecmatch.serialize(inside) if len(inside) >= 2 else None
+    return data, inside, edge
 
 
 def _zone_counts(page, entries: list) -> dict:
@@ -234,26 +233,42 @@ class ExtractLegend(AsyncTask):
 
 
 class SetLegendSample(AsyncTask):
-    def __init__(self, entry: LegendEntry, image_bgr: np.ndarray, box: tuple):
+    def __init__(
+        self, entry: LegendEntry, image_bgr: np.ndarray, box: tuple, bg_on: bool = False
+    ):
         self._entry = entry
         self._image_bgr = image_bgr
         self._box = box
+        self._bg_on = bg_on
 
     def prepare(self, project, session):
         page = project.active_page
-        return (page.drawing.pdf_data, page.page_number)
+        drawing = page.drawing
+        bg = self._bg_on and drawing.pdf_nobg_data is not None
+        pdf_bytes = drawing.pdf_nobg_data if bg else drawing.pdf_data
+        return (drawing.id, pdf_bytes, page.page_number, bg)
 
     def run(self, payload, engine, progress):
-        pdf_bytes, page_index = payload
+        drawing_id, pdf_bytes, page_index, bg = payload
         clean = tight_crop(self._image_bgr)
         mask = (clean.min(axis=2) < WHITE_THRESHOLD).astype(np.uint8) * 255
         _, img_buf = cv2.imencode(".png", clean)
         _, mask_buf = cv2.imencode(".png", mask)
-        template = _bake_template(pdf_bytes, page_index, self._box)
-        return (clean, mask, img_buf.tobytes(), mask_buf.tobytes(), template)
+        template, inside, edge = _bake_template(
+            drawing_id, pdf_bytes, page_index, self._box, bg
+        )
+        return (
+            clean,
+            mask,
+            img_buf.tobytes(),
+            mask_buf.tobytes(),
+            template,
+            inside,
+            edge,
+        )
 
     def apply(self, project, session, result):
-        clean, mask, img_data, mask_data, template = result
+        clean, mask, img_data, mask_data, template, inside, edge = result
         sample = Sample(
             legend_entry_id=self._entry.id,
             image_data=img_data,
@@ -268,29 +283,46 @@ class SetLegendSample(AsyncTask):
         self._entry.samples.append(sample)
         self._entry.dirty = True
         project.notify_legend_sample_inserted(self._entry, len(self._entry.samples) - 1)
+        project.notify_template_previewed(inside, edge)
 
 
 class AddLegendEntryFromSample(AsyncTask):
-    def __init__(self, label: str, image_bgr: np.ndarray, box: tuple):
+    def __init__(
+        self, label: str, image_bgr: np.ndarray, box: tuple, bg_on: bool = False
+    ):
         self._label = label
         self._image_bgr = image_bgr
         self._box = box
+        self._bg_on = bg_on
 
     def prepare(self, project, session):
         page = project.active_page
-        return (page.drawing.pdf_data, page.page_number)
+        drawing = page.drawing
+        bg = self._bg_on and drawing.pdf_nobg_data is not None
+        pdf_bytes = drawing.pdf_nobg_data if bg else drawing.pdf_data
+        return (drawing.id, pdf_bytes, page.page_number, bg)
 
     def run(self, payload, engine, progress):
-        pdf_bytes, page_index = payload
+        drawing_id, pdf_bytes, page_index, bg = payload
         clean = tight_crop(self._image_bgr)
         mask = (clean.min(axis=2) < WHITE_THRESHOLD).astype(np.uint8) * 255
         _, img_buf = cv2.imencode(".png", clean)
         _, mask_buf = cv2.imencode(".png", mask)
-        template = _bake_template(pdf_bytes, page_index, self._box)
-        return (clean, mask, img_buf.tobytes(), mask_buf.tobytes(), template)
+        template, inside, edge = _bake_template(
+            drawing_id, pdf_bytes, page_index, self._box, bg
+        )
+        return (
+            clean,
+            mask,
+            img_buf.tobytes(),
+            mask_buf.tobytes(),
+            template,
+            inside,
+            edge,
+        )
 
     def apply(self, project, session, result):
-        clean, mask, img_data, mask_data, template = result
+        clean, mask, img_data, mask_data, template, inside, edge = result
         entry = LegendEntry(
             label=self._label,
             image_data=img_data,
@@ -314,6 +346,7 @@ class AddLegendEntryFromSample(AsyncTask):
         session.flush()
         project.legend_entries.append(entry)
         project.notify_legend_entry_inserted(len(project.legend_entries) - 1)
+        project.notify_template_previewed(inside, edge)
 
 
 class RemoveLegendEntry(Task):
@@ -481,6 +514,8 @@ class RemoveDrawing(Task):
 
     def execute(self, project, session):
         drawing = self._drawing
+        drawing_id = drawing.id
+        page_ids = [p.id for p in drawing.pages]
         remaining = [d for d in project.drawings if d is not drawing]
         was_active = project.active_drawing is drawing
         next_drawing = remaining[0] if remaining else None
@@ -495,6 +530,7 @@ class RemoveDrawing(Task):
             project.active_drawing = None
         session.delete(drawing)
         session.flush()
+        evict_drawing(drawing_id, page_ids)
 
         if was_active and next_drawing is not None:
             idx = min(next_drawing.last_page_index, len(next_drawing.pages) - 1)
@@ -1105,9 +1141,10 @@ class ApplyCount(Command):
 
 
 class CountSymbols(AsyncTask):
-    def __init__(self, page_id: int, entry_ids: list[int]):
+    def __init__(self, page_id: int, entry_ids: list[int], bg_on: bool = False):
         self._page_id = page_id
         self._entry_ids = entry_ids
+        self._bg_on = bg_on
 
     def prepare(self, project, session):
         entries_data = []
@@ -1132,12 +1169,22 @@ class CountSymbols(AsyncTask):
                 (m.x, m.y, m.w, m.h)
             )
         page = session.get(Page, self._page_id)
-        return (entries_data, manual_by_entry, page.drawing.pdf_data, page.page_number)
+        drawing = page.drawing
+        bg = self._bg_on and drawing.pdf_nobg_data is not None
+        pdf_bytes = drawing.pdf_nobg_data if bg else drawing.pdf_data
+        return (
+            entries_data,
+            manual_by_entry,
+            drawing.id,
+            pdf_bytes,
+            page.page_number,
+            bg,
+        )
 
     def run(self, payload, engine, progress):
-        entries_data, manual_by_entry, pdf_bytes, page_index = payload
-        doc = fitz.open(stream=pdf_bytes, filetype="pdf")
-        page_segs = vecmatch.extract_segments(doc[page_index])
+        entries_data, manual_by_entry, drawing_id, pdf_bytes, page_index, bg = payload
+        page_segs = segments_for(drawing_id, page_index, pdf_bytes, bg)
+        page_index_data = vecmatch.build_page_index(page_segs)
         scale = DPI / 72.0
         total = len(entries_data)
         results = []
@@ -1151,7 +1198,7 @@ class CountSymbols(AsyncTask):
                 tmpl = vecmatch.build_template(tmpl_segs)
                 w = max(round(tmpl["w"] * scale), 1)
                 h = max(round(tmpl["h"] * scale), 1)
-                for hit in vecmatch.match(page_segs, tmpl):
+                for hit in vecmatch.match(page_index_data, tmpl):
                     x1 = round(hit["cx"] * scale - w / 2)
                     y1 = round(hit["cy"] * scale - h / 2)
                     all_boxes.append((x1, y1, x1 + w, y1 + h, hit["score"]))

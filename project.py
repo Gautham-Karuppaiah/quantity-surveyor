@@ -15,6 +15,7 @@ class Project(QObject):
     legend_sample_about_to_be_removed = pyqtSignal(object, int)
     legend_sample_removed = pyqtSignal()
     legend_entry_renamed = pyqtSignal(object)
+    template_previewed = pyqtSignal(object, object)
     active_page_changed = pyqtSignal()
     active_drawing_changed = pyqtSignal()
     active_legend_entry_changed = pyqtSignal()
@@ -111,6 +112,9 @@ class Project(QObject):
     def notify_legend_entry_renamed(self, entry: "LegendEntry"):
         self.legend_entry_renamed.emit(entry)
         self.legend_entries_changed.emit()
+
+    def notify_template_previewed(self, inside, edge):
+        self.template_previewed.emit(inside, edge)
 
     def add_section(self, section: Section):
         self.sections.append(section)

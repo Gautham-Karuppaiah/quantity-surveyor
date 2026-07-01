@@ -19,6 +19,7 @@ from PyQt6.QtWidgets import (
     QGraphicsScene,
     QGraphicsPixmapItem,
     QGraphicsRectItem,
+    QGraphicsLineItem,
     QGraphicsPolygonItem,
     QGraphicsPathItem,
     QGraphicsTextItem,
@@ -407,7 +408,12 @@ def start_set_symbol(controller):
         crop = controller.canvas.crop(rect)
         if not crop.isNull():
             controller.dispatch_async(
-                SetLegendSample(entry, qpixmap_to_bgr(crop), _rect_to_box(rect)),
+                SetLegendSample(
+                    entry,
+                    qpixmap_to_bgr(crop),
+                    _rect_to_box(rect),
+                    controller.canvas._bg_on,
+                ),
                 "Reading symbol...",
             )
 
@@ -424,7 +430,10 @@ def start_add_legend_entry(controller, parent):
         if ok and label.strip():
             controller.dispatch_async(
                 AddLegendEntryFromSample(
-                    label.strip(), qpixmap_to_bgr(crop), _rect_to_box(rect)
+                    label.strip(),
+                    qpixmap_to_bgr(crop),
+                    _rect_to_box(rect),
+                    controller.canvas._bg_on,
                 ),
                 "Reading symbol...",
             )
@@ -584,6 +593,7 @@ class PDFViewer(QGraphicsView):
         self._zone_items: list = []
         self._section_items: list = []
         self._poly_preview_items: list = []
+        self._template_flash_items: list = []
         self._pan_last = None
         self._active_tool = None
         self._preview_item: QGraphicsPixmapItem | None = None
@@ -629,11 +639,57 @@ class PDFViewer(QGraphicsView):
         self._zone_items = []
         self._section_items = []
         self._poly_preview_items = []
+        self._template_flash_items = []
         self._preview_item = None
         self._page = page
         self._build_source(page)
         self.fitInView(self._scene.sceneRect(), Qt.AspectRatioMode.KeepAspectRatio)
         self.viewport().update()
+
+    def clear(self):
+        self._scene.clear()
+        self._rect_item = None
+        self._overlay_items = []
+        self._zone_items = []
+        self._section_items = []
+        self._poly_preview_items = []
+        self._template_flash_items = []
+        self._preview_item = None
+        self._page = None
+        self._source = None
+        self._inflight = set()
+        self._req_level = None
+        self._pending = None
+        self._settle_timer.stop()
+        self._base = QImage()
+        self._scene.setSceneRect(0, 0, 0, 0)
+        self.viewport().update()
+
+    def flash_template(self, inside, edge):
+        self._clear_template_flash()
+        for segs, color in ((edge, QColor(220, 60, 60)), (inside, QColor(40, 200, 90))):
+            pen = QPen(color)
+            pen.setWidth(3)
+            pen.setCosmetic(True)
+            for _, mx, my, th, L, _ in segs:
+                hx = math.cos(th) * L / 2
+                hy = math.sin(th) * L / 2
+                item = QGraphicsLineItem(
+                    (mx - hx) * PX_PER_PT,
+                    (my - hy) * PX_PER_PT,
+                    (mx + hx) * PX_PER_PT,
+                    (my + hy) * PX_PER_PT,
+                )
+                item.setPen(pen)
+                item.setZValue(1000)
+                self._scene.addItem(item)
+                self._template_flash_items.append(item)
+        self.viewport().update()
+
+    def _clear_template_flash(self):
+        for item in self._template_flash_items:
+            self._scene.removeItem(item)
+        self._template_flash_items = []
 
     def _build_source(self, page):
         drawing = page.drawing
@@ -971,6 +1027,8 @@ class PDFViewer(QGraphicsView):
             super().mouseDoubleClickEvent(event)
 
     def mousePressEvent(self, event):
+        if self._template_flash_items:
+            self._clear_template_flash()
         if event.button() == Qt.MouseButton.MiddleButton:
             if not (self._active_tool and self._active_tool.is_started):
                 self._begin_pan(event.pos())
@@ -2049,6 +2107,7 @@ class MainWindow(QMainWindow):
         )
 
         self._project.active_page_changed.connect(self._on_active_page_changed)
+        self._project.template_previewed.connect(self.viewer.flash_template)
         self._project.markers_changed.connect(
             lambda: self.viewer.set_markers(
                 self._project.active_page.markers if self._project.active_page else []
@@ -2081,6 +2140,7 @@ class MainWindow(QMainWindow):
         controller.task_finished.connect(self._drain_import_queue)
 
         self._pending_bg = False
+        self._bg_drawing_id = None
         controller.task_finished.connect(self._on_bg_ready)
 
         view_menu = self.menuBar().addMenu("View")
@@ -2132,6 +2192,8 @@ class MainWindow(QMainWindow):
                 action.toggled.connect(run)
             else:
                 action.triggered.connect(run)
+            if name == "Remove Background":
+                self._bg_action = action
             self._toolbar.addAction(action)
             self._commands.append(action)
 
@@ -2219,8 +2281,15 @@ class MainWindow(QMainWindow):
 
     def _on_active_page_changed(self):
         page = self._project.active_page
+        drawing_id = page.drawing.id if page else None
+        if drawing_id != self._bg_drawing_id:
+            self._bg_drawing_id = drawing_id
+            if self._bg_action.isChecked():
+                self._bg_action.setChecked(False)
         if page:
             self.viewer.show_page(page)
+        else:
+            self.viewer.clear()
         self._update_marker_preview()
         self._update_untracked_banner()
 
@@ -2241,15 +2310,14 @@ class MainWindow(QMainWindow):
         if page is None:
             return
         entries = [
-            e
-            for e in self._project.legend_entries
-            if e.auto_count and e.samples and e.dirty
+            e for e in self._project.legend_entries if e.auto_count and e.samples
         ]
         if not entries:
             return
         entry_ids = [e.id for e in entries]
         self._controller.dispatch_async(
-            CountSymbols(page.id, entry_ids), "Counting symbols..."
+            CountSymbols(page.id, entry_ids, self._controller.canvas._bg_on),
+            "Counting symbols...",
         )
 
     def _add_marker_mode(self):

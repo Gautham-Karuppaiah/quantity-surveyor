@@ -2,10 +2,12 @@ import math
 import threading
 from collections import OrderedDict
 
+import fitz
 import pypdfium2 as pdfium
 from PyQt6.QtCore import QRectF, QObject, QRunnable, pyqtSignal
 from PyQt6.QtGui import QImage
 
+import vecmatch
 from imaging import DPI
 
 PX_PER_PT = DPI / 72
@@ -54,10 +56,17 @@ class TileCache:
             _, old = self._cache.popitem(last=False)
             self._bytes -= old.sizeInBytes()
 
+    def evict_pages(self, page_ids):
+        ids = set(page_ids)
+        for key in [k for k in self._cache if k[0] in ids]:
+            self._bytes -= self._cache.pop(key).sizeInBytes()
+
 
 tile_cache = TileCache()
 
 _docs: dict = {}
+
+_seg_cache: dict = {}
 
 
 def _doc_for(drawing_id: int, pdf_bytes: bytes, bg_on: bool):
@@ -65,6 +74,26 @@ def _doc_for(drawing_id: int, pdf_bytes: bytes, bg_on: bool):
     if key not in _docs:
         _docs[key] = (pdfium.PdfDocument(pdf_bytes), pdf_bytes)
     return _docs[key][0]
+
+
+def segments_for(drawing_id: int, page_index: int, pdf_bytes: bytes, bg: bool = False):
+    key = (drawing_id, page_index, bg)
+    segs = _seg_cache.get(key)
+    if segs is None:
+        doc = fitz.open(stream=pdf_bytes, filetype="pdf")
+        segs = vecmatch.extract_segments(doc[page_index])
+        _seg_cache[key] = segs
+    return segs
+
+
+def evict_drawing(drawing_id: int, page_ids):
+    tile_cache.evict_pages(page_ids)
+    for key in [k for k in _seg_cache if k[0] == drawing_id]:
+        del _seg_cache[key]
+    for bg in (False, True):
+        entry = _docs.pop((drawing_id, bg), None)
+        if entry is not None:
+            entry[0].close()
 
 
 def close_all():

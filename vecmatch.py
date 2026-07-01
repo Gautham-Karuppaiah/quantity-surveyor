@@ -74,9 +74,24 @@ def extract_segments(page):
     return segs
 
 
-def segments_in_box(segs, box):
+def segments_in_box_split(segs, box):
     x0, y0, x1, y1 = box
-    return [s for s in segs if x0 <= s[1] <= x1 and y0 <= s[2] <= y1]
+    inside, edge = [], []
+    for s in segs:
+        _, mx, my, th, L, _ = s
+        hx = math.cos(th) * L / 2
+        hy = math.sin(th) * L / 2
+        a_in = x0 <= mx - hx <= x1 and y0 <= my - hy <= y1
+        b_in = x0 <= mx + hx <= x1 and y0 <= my + hy <= y1
+        if a_in and b_in:
+            inside.append(s)
+        elif a_in or b_in or (x0 <= mx <= x1 and y0 <= my <= y1):
+            edge.append(s)
+    return inside, edge
+
+
+def segments_in_box(segs, box):
+    return segments_in_box_split(segs, box)[0]
 
 
 def _retup(col):
@@ -112,7 +127,9 @@ def build_template(segs):
         eys += [my - hy, my + hy]
     w = max(exs) - min(exs)
     h = max(eys) - min(eys)
-    size = max(w, h, 1.0)
+    xs = [s[1] for s in segs]
+    ys = [s[2] for s in segs]
+    size = max(max(xs) - min(xs), max(ys) - min(ys), 1.0)
     return {
         "cx": cx,
         "cy": cy,
@@ -191,12 +208,16 @@ def _dominant_omega(votes):
     return ext[best_i : best_i + best_n]
 
 
-def match(page_segs, tmpl, accept=ACCEPT):
+def build_page_index(page_segs):
+    return (_index_votes(page_segs), _index_pos(page_segs, max(POS_TOL, CELL)))
+
+
+def match(page_index, tmpl, accept=ACCEPT):
     if tmpl["n"] < 2:
         return []
     min_votes = max(3, int(0.4 * tmpl["n"]))
 
-    vidx = _index_votes(page_segs)
+    vidx, posg = page_index
     acc = defaultdict(list)
     for (typ, Lq, col), th_i, ux, uy in tmpl["votes"]:
         for dq in (-1, 0, 1):
@@ -207,7 +228,6 @@ def match(page_segs, tmpl, accept=ACCEPT):
                 om = (th_p - th_i) % TAU
                 acc[(round(cx / CELL), round(cy / CELL))].append((cx, cy, om))
 
-    posg = _index_pos(page_segs, max(POS_TOL, CELL))
     cand = []
     for gx, gy in list(acc.keys()):
         nbr = []
