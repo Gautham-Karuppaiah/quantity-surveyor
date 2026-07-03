@@ -91,9 +91,7 @@ def evict_drawing(drawing_id: int, page_ids):
     for key in [k for k in _seg_cache if k[0] == drawing_id]:
         del _seg_cache[key]
     for bg in (False, True):
-        entry = _docs.pop((drawing_id, bg), None)
-        if entry is not None:
-            entry[0].close()
+        _docs.pop((drawing_id, bg), None)
 
 
 def close_all():
@@ -115,7 +113,8 @@ class PageSource:
         self.page_index = page_index
         self.bg_on = bg_on
         self.pdf_bytes = pdf_bytes
-        self._page = _doc_for(drawing_id, pdf_bytes, bg_on)[page_index]
+        self._doc = _doc_for(drawing_id, pdf_bytes, bg_on)
+        self._page = self._doc[page_index]
         self.page_w, self.page_h = self._page.get_size()
         self.scene_w = self.page_w * PX_PER_PT
         self.scene_h = self.page_h * PX_PER_PT
