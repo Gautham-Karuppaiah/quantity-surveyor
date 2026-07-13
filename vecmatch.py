@@ -205,6 +205,24 @@ def build_template(segs):
     }
 
 
+def reflect_segs(segs):
+    return [
+        Seg(
+            s.kind,
+            s.mid_x,
+            -s.mid_y,
+            -s.angle,
+            s.length,
+            s.color,
+            s.c1_along,
+            -s.c1_perp,
+            s.c2_along,
+            -s.c2_perp,
+        )
+        for s in segs
+    ]
+
+
 def _index_votes(segs):
     idx = defaultdict(list)
     for s in segs:

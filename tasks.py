@@ -1248,10 +1248,16 @@ class CountSymbols(AsyncTask):
                 tmpl_segs = vecmatch.deserialize(data)
                 if len(tmpl_segs) < 2:
                     continue
-                tmpl = vecmatch.build_template(tmpl_segs)
                 w = max(round(sw * 1.1), 1)
                 h = max(round(sh * 1.1), 1)
-                for hit in vecmatch.match(page_index_data, tmpl):
+                variants = (
+                    vecmatch.build_template(tmpl_segs),
+                    vecmatch.build_template(vecmatch.reflect_segs(tmpl_segs)),
+                )
+                hits = []
+                for tmpl in variants:
+                    hits.extend(vecmatch.match(page_index_data, tmpl))
+                for hit in hits:
                     x1 = round(hit["cx"] * scale - w / 2)
                     y1 = round(hit["cy"] * scale - h / 2)
                     all_boxes.append((x1, y1, x1 + w, y1 + h, hit["score"]))
