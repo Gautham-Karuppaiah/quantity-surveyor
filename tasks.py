@@ -594,14 +594,25 @@ class RemoveBackground(AsyncTask):
 
     def prepare(self, project, session):
         drawing = session.get(Drawing, self._drawing_id)
-        return drawing.pdf_data
+        pages = [(p.id, p.page_number) for p in drawing.pages]
+        return (drawing.pdf_data, pages)
 
     def run(self, payload, engine, progress):
-        return remove_background(payload)
+        pdf_bytes, pages = payload
+        nobg = remove_background(pdf_bytes)
+        doc = fitz.open(stream=nobg, filetype="pdf")
+        previews = {pid: render_preview_bytes(doc, pnum) for pid, pnum in pages}
+        doc.close()
+        return (nobg, previews)
 
     def apply(self, project, session, result):
+        nobg, previews = result
         drawing = session.get(Drawing, self._drawing_id)
-        drawing.pdf_nobg_data = result
+        drawing.pdf_nobg_data = nobg
+        for pid, data in previews.items():
+            page = session.get(Page, pid)
+            if page is not None:
+                page.preview_nobg_data = data
 
 
 class ExportProject(Task):

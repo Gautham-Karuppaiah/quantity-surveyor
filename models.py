@@ -61,6 +61,9 @@ class Page(Base):
     drawing_id: Mapped[int] = mapped_column(ForeignKey("drawings.id"))
     page_number: Mapped[int]
     preview_data: Mapped[bytes] = mapped_column(LargeBinary, deferred=True)
+    preview_nobg_data: Mapped[bytes | None] = mapped_column(
+        LargeBinary, deferred=True, nullable=True
+    )
     width_pt: Mapped[float] = mapped_column(default=0.0)
     height_pt: Mapped[float] = mapped_column(default=0.0)
     finished_at: Mapped[datetime | None] = mapped_column(nullable=True)

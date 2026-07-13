@@ -702,14 +702,16 @@ class PDFViewer(QGraphicsView):
         drawing = page.drawing
         if self._bg_on and drawing.pdf_nobg_data is not None:
             pdf_bytes, bg_on = drawing.pdf_nobg_data, True
+            preview = page.preview_nobg_data or page.preview_data
         else:
             pdf_bytes, bg_on = drawing.pdf_data, False
+            preview = page.preview_data
         self._inflight = set()
         self._req_level = None
         self._pending = None
         self._settle_timer.stop()
         self._base = QImage()
-        self._base.loadFromData(page.preview_data)
+        self._base.loadFromData(preview)
         self._source = PageSource(
             page.id, drawing.id, page.page_number, pdf_bytes, bg_on
         )
