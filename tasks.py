@@ -1,6 +1,6 @@
 import os
 import json
-from collections import defaultdict
+from collections import defaultdict, deque
 from datetime import datetime
 
 import xlsxwriter
@@ -194,6 +194,9 @@ class Command(Task):
     def undo(self, project, session):
         raise NotImplementedError
 
+    def references_entry(self, entry_id: int) -> bool:
+        return False
+
 
 class AsyncTask:
     def prepare(self, project, session):
@@ -359,12 +362,22 @@ class RemoveLegendEntry(Task):
         project.notify_legend_entry_about_to_be_removed(self._row)
 
     def execute(self, project, session):
+        entry_id = self._entry.id
         for marker in list(self._entry.markers):
             marker.page.markers.remove(marker)
         session.delete(self._entry)
         session.flush()
         project.legend_entries.remove(self._entry)
-        project.invalidate_entry_counts(self._entry.id)
+        project.invalidate_entry_counts(entry_id)
+        for drawing in project.drawings:
+            for page in drawing.pages:
+                page.undo_stack = deque(
+                    (c for c in page.undo_stack if not c.references_entry(entry_id)),
+                    maxlen=page.undo_stack.maxlen,
+                )
+                page.redo_stack = deque(
+                    c for c in page.redo_stack if not c.references_entry(entry_id)
+                )
 
     def notify(self, project):
         project.notify_legend_entry_removed()
@@ -821,6 +834,7 @@ class ExportProject(Task):
 class AddMarker(Command):
     def __init__(self, entry: LegendEntry, page: Page, x: int, y: int, w: int, h: int):
         self._entry = entry
+        self._entry_id = entry.id
         self._page = page
         self._marker = Marker(
             legend_entry_id=entry.id, page_id=page.id, x=x, y=y, w=w, h=h
@@ -838,6 +852,9 @@ class AddMarker(Command):
         make_transient(self._marker)
         self._marker.id = None
 
+    def references_entry(self, entry_id: int) -> bool:
+        return self._entry_id == entry_id
+
     def notify(self, project):
         project.notify_markers_changed()
 
@@ -845,6 +862,7 @@ class AddMarker(Command):
 class DeleteMarker(Command):
     def __init__(self, marker: Marker, page: Page):
         self._marker = marker
+        self._entry_id = marker.legend_entry_id
         self._page = page
 
     def execute(self, project, session):
@@ -857,6 +875,9 @@ class DeleteMarker(Command):
         self._page.markers.append(self._marker)
         session.add(self._marker)
         session.flush()
+
+    def references_entry(self, entry_id: int) -> bool:
+        return self._entry_id == entry_id
 
     def notify(self, project):
         project.notify_markers_changed()
@@ -1141,8 +1162,10 @@ class ApplyCount(Command):
             if m.source == "auto" and m.legend_entry_id in self._entry_ids
         ]
         for m in self._removed:
-            self._page.markers.remove(m)
-            session.delete(m)
+            if m in self._page.markers:
+                self._page.markers.remove(m)
+            if m in session:
+                session.delete(m)
         session.flush()
         self._added = []
         for entry_id, x, y, w, h, score in self._results:
@@ -1163,8 +1186,10 @@ class ApplyCount(Command):
 
     def undo(self, project, session):
         for m in self._added:
-            self._page.markers.remove(m)
-            session.delete(m)
+            if m in self._page.markers:
+                self._page.markers.remove(m)
+            if m in session:
+                session.delete(m)
         session.flush()
         for m in self._added:
             make_transient(m)
@@ -1172,9 +1197,13 @@ class ApplyCount(Command):
         for m in self._removed:
             make_transient(m)
             m.id = None
-            self._page.markers.append(m)
+            if m not in self._page.markers:
+                self._page.markers.append(m)
             session.add(m)
         session.flush()
+
+    def references_entry(self, entry_id: int) -> bool:
+        return entry_id in self._entry_ids
 
     def notify(self, project):
         project.mark_counted(self._page.id, self._entry_ids)
