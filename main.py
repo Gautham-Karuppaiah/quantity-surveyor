@@ -676,14 +676,14 @@ class PDFViewer(QGraphicsView):
             pen = QPen(color)
             pen.setWidth(3)
             pen.setCosmetic(True)
-            for _, mx, my, th, L, _ in segs:
-                hx = math.cos(th) * L / 2
-                hy = math.sin(th) * L / 2
+            for s in segs:
+                hx = math.cos(s.angle) * s.length / 2
+                hy = math.sin(s.angle) * s.length / 2
                 item = QGraphicsLineItem(
-                    (mx - hx) * PX_PER_PT,
-                    (my - hy) * PX_PER_PT,
-                    (mx + hx) * PX_PER_PT,
-                    (my + hy) * PX_PER_PT,
+                    (s.mid_x - hx) * PX_PER_PT,
+                    (s.mid_y - hy) * PX_PER_PT,
+                    (s.mid_x + hx) * PX_PER_PT,
+                    (s.mid_y + hy) * PX_PER_PT,
                 )
                 item.setPen(pen)
                 item.setZValue(1000)
