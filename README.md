@@ -1,22 +1,19 @@
 # qs-automation
 
-PDF symbol counter for construction quantity takeoffs.
+Assisted quantity takeoff for construction drawings — find and count repeated symbols across PDF sheets, a job estimators otherwise do by hand.
 
-Import PDF drawings, extract a legend, and count symbols across pages automatically. Draw zones to get per-zone counts. Export results to a spreadsheet.
+Import PDF drawings, mark a symbol once, and the tool locates every other instance across the page. Break the sheet into sections and zones for per-area counts, then export to a spreadsheet. The estimator stays in the loop and reviews every result.
 
 ![QS Automation main window](full.png)
 
 ## Features
 
-- Import multi-page PDF drawings
-- Fast tile-based viewer - renders and caches only the visible region, so large sheets open instantly and pan smoothly
-- Manual and automatic marker placement
-- Template matching with color pre-filter for symbol counting
-- Background removal - drops grey vector linework at the PDF level, leaving symbols intact
-- Draw polygon or rectangle zones, get per-zone counts
-- Undo/redo for manual edits
-- Export counts to xlsx (rows per zone, columns per legend entry)
-- Project files saved as `.qsproj` (SQLite, storing the source PDFs)
+- **Mark once, count everywhere** — mark a symbol and the tool finds every other instance on the page, at any rotation; you review and correct the results
+- **Background removal** — strips out the grey linework, leaving just the symbols so they're easy to see and count
+- **Sections & zones** — split a sheet into named areas (rectangle or polygon) for per-area counts, and track what's finished as you go
+- **Fast on big sheets** — large drawings open instantly and pan smoothly
+- **Spreadsheet export** — one-click xlsx, laid out as a bill of quantities
+- **Single-file projects** — everything saved in one `.qsproj`, source PDFs included
 
 ## Download
 
@@ -35,12 +32,13 @@ python main.py
 
 ## Stack
 
-- PyQt6 - UI
-- pypdfium2 - tiled display rendering (releases the GIL, so tiles render off the UI thread)
-- PyMuPDF - crop and full-page counting renders
-- pikepdf - vector background removal
-- OpenCV - template matching
-- SQLAlchemy - project persistence
+- **PyQt6** — desktop UI
+- **PyMuPDF** — vector extraction and page/crop rendering for counting
+- **pypdfium2** — tiled display rendering (releases the GIL, so tiles render off the UI thread)
+- **pikepdf** — vector background removal at the PDF token level
+- **NumPy / OpenCV** — image ops and the raster-matching fallback
+- **SQLAlchemy + SQLite** — project persistence
+- **XlsxWriter** — spreadsheet export
 
 ## Planned
 
