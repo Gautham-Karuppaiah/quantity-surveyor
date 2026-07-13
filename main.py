@@ -56,6 +56,7 @@ from PyQt6.QtGui import (
     QPolygonF,
     QPainterPath,
     QCursor,
+    QDesktopServices,
 )
 from PyQt6.QtCore import (
     Qt,
@@ -69,6 +70,7 @@ from PyQt6.QtCore import (
     QThread,
     QThreadPool,
     QTimer,
+    QUrl,
     QEvent,
 )
 
@@ -2077,6 +2079,7 @@ class MainWindow(QMainWindow):
         super().__init__()
         self._controller = controller
         self._project = controller.project
+        self._project_path = project_path
 
         self.setWindowTitle(f"QS Automation — {project_path}")
         self.resize(1200, 900)
@@ -2391,14 +2394,16 @@ class MainWindow(QMainWindow):
             )
             if dialog.exec() != QDialog.DialogCode.Accepted:
                 return
+        default = os.path.splitext(self._project_path)[0] + ".xlsx"
         path, _ = QFileDialog.getSaveFileName(
-            self, "Export", "", "Excel Files (*.xlsx)"
+            self, "Export", default, "Excel Files (*.xlsx)"
         )
         if not path:
             return
         if not path.endswith(".xlsx"):
             path += ".xlsx"
         self._controller.dispatch(ExportProject(path))
+        QDesktopServices.openUrl(QUrl.fromLocalFile(path))
 
     def _import_drawing(self):
         paths, _ = QFileDialog.getOpenFileNames(
