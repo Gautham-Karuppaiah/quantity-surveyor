@@ -12,3 +12,4 @@ prof/
 .pytest_cache/
 cubicasa5k/
 cubicasa5k.zip
+.venv

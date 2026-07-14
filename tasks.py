@@ -1269,35 +1269,36 @@ class CountSymbols(AsyncTask):
         page_index_data = vecmatch.build_page_index(page_segs)
         scale = DPI / 72.0
         total = len(entries_data)
-        results = []
+        cands = []
         for i, (entry_id, templates) in enumerate(entries_data):
-            manual_boxes = manual_by_entry.get(entry_id, [])
-            all_boxes = []
             for data, sw, sh in templates:
                 tmpl_segs = vecmatch.deserialize(data)
                 if len(tmpl_segs) < 2:
                     continue
-                w = max(round(sw * 1.1), 1)
-                h = max(round(sh * 1.1), 1)
                 variants = (
                     vecmatch.build_template(tmpl_segs),
                     vecmatch.build_template(vecmatch.reflect_segs(tmpl_segs)),
                 )
-                hits = []
                 for tmpl in variants:
-                    hits.extend(vecmatch.match(page_index_data, tmpl))
-                for hit in hits:
-                    x1 = round(hit["cx"] * scale - w / 2)
-                    y1 = round(hit["cy"] * scale - h / 2)
-                    all_boxes.append((x1, y1, x1 + w, y1 + h, hit["score"]))
-            for x1, y1, x2, y2, score in self._nms(all_boxes):
-                if any(
-                    x1 < mx + mw and x2 > mx and y1 < my + mh and y2 > my
-                    for (mx, my, mw, mh) in manual_boxes
-                ):
-                    continue
-                results.append((entry_id, x1, y1, x2 - x1, y2 - y1, score))
+                    for c in vecmatch.match(page_index_data, tmpl):
+                        c["entry_id"] = entry_id
+                        c["sw"] = sw
+                        c["sh"] = sh
+                        cands.append(c)
             progress(i + 1, total)
+        results = []
+        for c in vecmatch.arbitrate(cands):
+            entry_id = c["entry_id"]
+            w = max(round(c["sw"] * 1.1), 1)
+            h = max(round(c["sh"] * 1.1), 1)
+            x1 = round(c["cx"] * scale - w / 2)
+            y1 = round(c["cy"] * scale - h / 2)
+            if any(
+                x1 < mx + mw and x1 + w > mx and y1 < my + mh and y1 + h > my
+                for (mx, my, mw, mh) in manual_by_entry.get(entry_id, [])
+            ):
+                continue
+            results.append((entry_id, x1, y1, w, h, c["score"]))
         return results
 
     def apply(self, project, session, result):
@@ -1305,24 +1306,3 @@ class CountSymbols(AsyncTask):
         if page is None or page.id != self._page_id:
             page = session.get(Page, self._page_id)
         return ApplyCount(page, self._entry_ids, result)
-
-    def _nms(self, boxes, overlap=0.3):
-        if not boxes:
-            return []
-        boxes = sorted(boxes, key=lambda b: (b[2] - b[0]) * (b[3] - b[1]), reverse=True)
-        kept = []
-        for box in boxes:
-            x1, y1, x2, y2 = box[:4]
-            for kb in kept:
-                kx1, ky1, kx2, ky2 = kb[:4]
-                ix1, iy1 = max(x1, kx1), max(y1, ky1)
-                ix2, iy2 = min(x2, kx2), min(y2, ky2)
-                if (
-                    ix2 > ix1
-                    and iy2 > iy1
-                    and (ix2 - ix1) * (iy2 - iy1) / ((x2 - x1) * (y2 - y1)) > overlap
-                ):
-                    break
-            else:
-                kept.append(box)
-        return kept

@@ -2347,11 +2347,9 @@ class MainWindow(QMainWindow):
         if page is None:
             return
         entries = [
-            e
-            for e in self._project.legend_entries
-            if e.auto_count and e.samples and self._project.count_dirty(page.id, e.id)
+            e for e in self._project.legend_entries if e.auto_count and e.samples
         ]
-        if not entries:
+        if not any(self._project.count_dirty(page.id, e.id) for e in entries):
             return
         entry_ids = [e.id for e in entries]
         self._controller.dispatch_async(

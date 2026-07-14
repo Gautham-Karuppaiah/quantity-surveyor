@@ -8,17 +8,21 @@ import fitz
 TAU = 2 * math.pi
 
 LENGTH_QUANT = 1.0
-LENGTH_TOL = 2.0
 VOTE_CELL = 2.0
-POS_TOL = 0.5
-ANGLE_TOL = 0.10
 ROTATION_TOL = 0.10
-RECALL_ACCEPT = 0.9
 COLOR_QUANT = 12.0
 MAX_VOTERS = 24
-MIN_PRECISION = 0.85
 SAGITTA_QUANT = 1.0
-CONTROL_TOL = 1.5
+QUORUM_FRACTION = 0.25
+DOT_SPACING = 0.5
+DIST_CAP = 1.25
+DIRECTION_WEIGHT = 2.0
+RECALL_MIN = 0.92
+PRECISION_MIN = 0.7
+NOVELTY_MIN = 0.5
+COARSE_STRIDE = 5
+COARSE_SLACK = 0.15
+GRID_CELL = 2.0
 
 
 class Seg(NamedTuple):
@@ -32,6 +36,20 @@ class Seg(NamedTuple):
     c1_perp: float = 0.0
     c2_along: float = 0.0
     c2_perp: float = 0.0
+
+
+class VoteKey(NamedTuple):
+    kind: str
+    length_q: int
+    color: tuple
+    sagitta_q: int
+
+
+class Voter(NamedTuple):
+    key: VoteKey
+    angle: float
+    ux: float
+    uy: float
 
 
 def _sagitta(c1_perp, c2_perp):
@@ -179,8 +197,8 @@ def build_template(segs):
             )
         )
         sag_q = round(_sagitta(s.c1_perp, s.c2_perp) / SAGITTA_QUANT)
-        key = (s.kind, round(s.length / LENGTH_QUANT), s.color, sag_q)
-        votes.append((key, s.angle, ux, uy))
+        key = VoteKey(s.kind, round(s.length / LENGTH_QUANT), s.color, sag_q)
+        votes.append(Voter(key, s.angle, ux, uy))
         hx, hy = math.cos(s.angle) * s.length / 2, math.sin(s.angle) * s.length / 2
         exs += [s.mid_x - hx, s.mid_x + hx]
         eys += [s.mid_y - hy, s.mid_y + hy]
@@ -189,7 +207,10 @@ def build_template(segs):
     xs = [s.mid_x for s in segs]
     ys = [s.mid_y for s in segs]
     size = max(max(xs) - min(xs), max(ys) - min(ys), 1.0)
+    dots = [(x - cx, y - cy, ang, col) for x, y, ang, col in sample_dots(segs)]
     return {
+        "dots": dots,
+        "ink": _ink_grid(dots),
         "cx": cx,
         "cy": cy,
         "elems": elems,
@@ -203,6 +224,205 @@ def build_template(segs):
         "by0": min(eys) - cy,
         "by1": max(eys) - cy,
     }
+
+
+def _endpoints(s):
+    hx = math.cos(s.angle) * s.length / 2
+    hy = math.sin(s.angle) * s.length / 2
+    return (s.mid_x - hx, s.mid_y - hy), (s.mid_x + hx, s.mid_y + hy)
+
+
+def _curve_points(s):
+    p0, p3 = _endpoints(s)
+    ux, uy = math.cos(s.angle), math.sin(s.angle)
+    nx, ny = -uy, ux
+    c1 = (
+        p0[0] + s.c1_along * ux + s.c1_perp * nx,
+        p0[1] + s.c1_along * uy + s.c1_perp * ny,
+    )
+    c2 = (
+        p0[0] + s.c2_along * ux + s.c2_perp * nx,
+        p0[1] + s.c2_along * uy + s.c2_perp * ny,
+    )
+    return p0, c1, c2, p3
+
+
+def _ink_color(s):
+    stroke, fill = s.color
+    if stroke is not None:
+        return stroke
+    if fill is not None:
+        return fill
+    return (0, 0, 0)
+
+
+def sample_dots(segs, spacing=None):
+    if spacing is None:
+        spacing = DOT_SPACING
+    dots = []
+    for s in segs:
+        col = _ink_color(s)
+        if s.kind == "c":
+            p0, c1, c2, p3 = _curve_points(s)
+            poly = math.dist(p0, c1) + math.dist(c1, c2) + math.dist(c2, p3)
+            arc = (s.length + poly) / 2
+            n = max(3, int(arc / spacing) + 1)
+            for i in range(n):
+                t = i / (n - 1)
+                mt = 1 - t
+                x = (
+                    mt**3 * p0[0]
+                    + 3 * mt**2 * t * c1[0]
+                    + 3 * mt * t**2 * c2[0]
+                    + t**3 * p3[0]
+                )
+                y = (
+                    mt**3 * p0[1]
+                    + 3 * mt**2 * t * c1[1]
+                    + 3 * mt * t**2 * c2[1]
+                    + t**3 * p3[1]
+                )
+                dx = (
+                    3 * mt**2 * (c1[0] - p0[0])
+                    + 6 * mt * t * (c2[0] - c1[0])
+                    + 3 * t**2 * (p3[0] - c2[0])
+                )
+                dy = (
+                    3 * mt**2 * (c1[1] - p0[1])
+                    + 6 * mt * t * (c2[1] - c1[1])
+                    + 3 * t**2 * (p3[1] - c2[1])
+                )
+                ang = math.atan2(dy, dx) % math.pi if (dx or dy) else s.angle % math.pi
+                dots.append((x, y, ang, col))
+        else:
+            (x0, y0), (x1, y1) = _endpoints(s)
+            ang = s.angle % math.pi
+            n = max(2, int(s.length / spacing) + 1)
+            for i in range(n):
+                t = i / (n - 1)
+                dots.append((x0 + (x1 - x0) * t, y0 + (y1 - y0) * t, ang, col))
+    return dots
+
+
+def _dot_grid(dots, cell=None):
+    if cell is None:
+        cell = GRID_CELL
+    g = defaultdict(list)
+    for i, d in enumerate(dots):
+        g[(int(d[0] // cell), int(d[1] // cell))].append(i)
+    return g
+
+
+def _ink_grid(dots, cell=None):
+    if cell is None:
+        cell = GRID_CELL
+    g = defaultdict(list)
+    for i, d in enumerate(dots):
+        g[(d[3], int(d[0] // cell), int(d[1] // cell))].append(i)
+    return g
+
+
+def _nearest_ink(x, y, ang, col, dots, ink, cell=None):
+    if cell is None:
+        cell = GRID_CELL
+    best = DIST_CAP
+    best_sq = best * best
+    best_i = -1
+    r = int(DIST_CAP // cell) + 1
+    gx, gy = int(x // cell), int(y // cell)
+    for gcx in range(gx - r, gx + r + 1):
+        for gcy in range(gy - r, gy + r + 1):
+            for i in ink.get((col, gcx, gcy), ()):
+                d = dots[i]
+                dx, dy = d[0] - x, d[1] - y
+                dist_sq = dx * dx + dy * dy
+                if dist_sq >= best_sq:
+                    continue
+                adiff = abs(d[2] - ang)
+                adiff = min(adiff, math.pi - adiff)
+                cost = math.sqrt(dist_sq) + DIRECTION_WEIGHT * adiff
+                if cost < best:
+                    best = cost
+                    best_sq = best * best
+                    best_i = i
+    return best_i
+
+
+def _recall(cx, cy, om, tmpl, page_dots, ink, stride=1, floor=0.0):
+    ca, sa = math.cos(om), math.sin(om)
+    tdots = tmpl["dots"][::stride] if stride > 1 else tmpl["dots"]
+    n = len(tdots)
+    if not n:
+        return 0.0, set()
+    hits = 0
+    matched = set()
+    for k, (ox, oy, ang, col) in enumerate(tdots):
+        i = _nearest_ink(
+            cx + ox * ca - oy * sa,
+            cy + ox * sa + oy * ca,
+            (ang + om) % math.pi,
+            col,
+            page_dots,
+            ink,
+        )
+        if i >= 0:
+            hits += 1
+            matched.add(i)
+        elif hits + (n - k - 1) < floor * n:
+            return 0.0, matched
+    return hits / n, matched
+
+
+def _footprint(cx, cy, om, tmpl, page_dots, grid, cell=None):
+    if cell is None:
+        cell = GRID_CELL
+    bx0, bx1 = tmpl["bx0"] - DIST_CAP, tmpl["bx1"] + DIST_CAP
+    by0, by1 = tmpl["by0"] - DIST_CAP, tmpl["by1"] + DIST_CAP
+    R = math.hypot(max(abs(bx0), abs(bx1)), max(abs(by0), abs(by1)))
+    ca, sa = math.cos(-om), math.sin(-om)
+    tdots = tmpl["dots"]
+    tink = tmpl["ink"]
+    foot = set()
+    expl = set()
+    for gx in range(int((cx - R) // cell), int((cx + R) // cell) + 1):
+        for gy in range(int((cy - R) // cell), int((cy + R) // cell) + 1):
+            for i in grid.get((gx, gy), ()):
+                d = page_dots[i]
+                dx, dy = d[0] - cx, d[1] - cy
+                ux = dx * ca - dy * sa
+                uy = dx * sa + dy * ca
+                if not (bx0 <= ux <= bx1 and by0 <= uy <= by1):
+                    continue
+                foot.add(i)
+                j = _nearest_ink(ux, uy, (d[2] - om) % math.pi, d[3], tdots, tink)
+                if j >= 0:
+                    expl.add(i)
+    return foot, expl
+
+
+def arbitrate(cands):
+    def prec0(c):
+        return len(c["expl"]) / len(c["foot"]) if c["foot"] else 1.0
+
+    cands = sorted(cands, key=lambda c: (-min(c["recall"], prec0(c)), -len(c["expl"])))
+    claimed = set()
+    kept = []
+    for c in cands:
+        matched = c["matched"]
+        if not matched:
+            continue
+        novel = len(matched - claimed) / len(matched)
+        if novel < NOVELTY_MIN:
+            continue
+        foot = c["foot"] - claimed
+        expl = c["expl"] - claimed
+        prec = len(expl) / len(foot) if foot else 1.0
+        if prec < PRECISION_MIN:
+            continue
+        c["score"] = min(c["recall"], prec)
+        claimed |= matched | c["expl"]
+        kept.append(c)
+    return kept
 
 
 def reflect_segs(segs):
@@ -237,140 +457,76 @@ def _index_votes(segs):
     return idx
 
 
-def _index_pos(segs, cell):
-    g = defaultdict(list)
-    for s in segs:
-        g[(int(s.mid_x // cell), int(s.mid_y // cell))].append(s)
-    return g
-
-
-def _verify(cx, cy, om, tmpl, posg, cell):
-    ca, sa = math.cos(om), math.sin(om)
-    matched = 0
-    for kind, off_x, off_y, angle, length, color, c1a, c1p, c2a, c2p in tmpl["elems"]:
-        px = cx + (off_x * ca - off_y * sa)
-        py = cy + (off_x * sa + off_y * ca)
-        pth = angle + om
-        found = False
-        gx0 = int((px - POS_TOL) // cell)
-        gx1 = int((px + POS_TOL) // cell)
-        gy0 = int((py - POS_TOL) // cell)
-        gy1 = int((py + POS_TOL) // cell)
-        for gx in range(gx0, gx1 + 1):
-            for gy in range(gy0, gy1 + 1):
-                for s2 in posg.get((gx, gy), ()):
-                    if (
-                        s2.kind != kind
-                        or s2.color != color
-                        or abs(s2.length - length) > LENGTH_TOL
-                    ):
-                        continue
-                    if (s2.mid_x - px) ** 2 + (s2.mid_y - py) ** 2 > POS_TOL**2:
-                        continue
-                    d = abs((s2.angle - pth) % math.pi)
-                    if min(d, math.pi - d) > ANGLE_TOL:
-                        continue
-                    if kind == "c":
-                        sd = (s2.angle - pth + math.pi) % TAU - math.pi
-                        if abs(sd) > math.pi / 2:
-                            e1a, e1p, e2a, e2p = length - c2a, -c2p, length - c1a, -c1p
-                        else:
-                            e1a, e1p, e2a, e2p = c1a, c1p, c2a, c2p
-                        if (
-                            abs(s2.c1_along - e1a) > CONTROL_TOL
-                            or abs(s2.c1_perp - e1p) > CONTROL_TOL
-                            or abs(s2.c2_along - e2a) > CONTROL_TOL
-                            or abs(s2.c2_perp - e2p) > CONTROL_TOL
-                        ):
-                            continue
-                    found = True
-                    break
-                if found:
-                    break
-            if found:
-                break
-        if found:
-            matched += 1
-    return matched / tmpl["n"]
-
-
-def _footprint_count(cx, cy, om, tmpl, posg, cell):
-    bx0, bx1 = tmpl["bx0"] - POS_TOL, tmpl["bx1"] + POS_TOL
-    by0, by1 = tmpl["by0"] - POS_TOL, tmpl["by1"] + POS_TOL
-    R = math.hypot(max(abs(bx0), abs(bx1)), max(abs(by0), abs(by1)))
-    ca, sa = math.cos(-om), math.sin(-om)
-    gx0 = int((cx - R) // cell)
-    gx1 = int((cx + R) // cell)
-    gy0 = int((cy - R) // cell)
-    gy1 = int((cy + R) // cell)
-
-    cnt = 0
-    for gx in range(gx0, gx1 + 1):
-        for gy in range(gy0, gy1 + 1):
-            for s in posg.get((gx, gy), ()):
-                hx = math.cos(s.angle) * s.length / 2
-                hy = math.sin(s.angle) * s.length / 2
-
-                ax = s.mid_x - hx
-                ay = s.mid_y - hy
-                bx = s.mid_x + hx
-                by = s.mid_y + hy
-
-                adx = ax - cx
-                ady = ay - cy
-                bdx = bx - cx
-                bdy = by - cy
-
-                aux = adx * ca - ady * sa
-                auy = adx * sa + ady * ca
-                bux = bdx * ca - bdy * sa
-                buy = bdx * sa + bdy * ca
-
-                if (
-                    bx0 <= aux <= bx1
-                    and by0 <= auy <= by1
-                    and bx0 <= bux <= bx1
-                    and by0 <= buy <= by1
-                ):
-                    cnt += 1
-    return cnt
-
-
-def _dominant_omega(votes):
-    if not votes:
-        return []
-    order = sorted(votes, key=lambda v: v[2])
-    n = len(order)
-    angs = [v[2] for v in order] + [v[2] + TAU for v in order]
-    ext = order + order
-    best_i, best_n = 0, 0
-    j = 0
-    for i in range(n):
-        if j < i:
-            j = i
-        while j < i + n and angs[j] - angs[i] <= ROTATION_TOL:
-            j += 1
-        if j - i > best_n:
-            best_n, best_i = j - i, i
-    return ext[best_i : best_i + best_n]
-
-
 def build_page_index(page_segs):
-    return (_index_votes(page_segs), _index_pos(page_segs, max(POS_TOL, VOTE_CELL)))
+    dots = sample_dots(page_segs)
+    return {
+        "vidx": _index_votes(page_segs),
+        "dots": dots,
+        "grid": _dot_grid(dots),
+        "ink": _ink_grid(dots),
+    }
 
 
-def match(page_index, tmpl, accept=RECALL_ACCEPT):
+def _omega_clusters(votes, min_votes, max_clusters=4):
+    by_angle = sorted(votes, key=lambda v: v[2])
+    n = len(by_angle)
+    alive = [True] * n
+    remaining = n
+    clusters = []
+    while len(clusters) < max_clusters and remaining >= min_votes:
+        alive_idx = [i for i in range(n) if alive[i]]
+        m = len(alive_idx)
+        angles = [by_angle[i][2] for i in alive_idx]
+        angles += [a + TAU for a in angles]
+        best_start, best_len = 0, 0
+        j = 0
+        for i in range(m):
+            if j < i:
+                j = i
+            while j < i + m and angles[j] - angles[i] <= ROTATION_TOL:
+                j += 1
+            if j - i > best_len:
+                best_len, best_start = j - i, i
+        if best_len < min_votes:
+            break
+        picked = [alive_idx[k % m] for k in range(best_start, best_start + best_len)]
+        clusters.append([by_angle[i] for i in picked])
+        for i in picked:
+            alive[i] = False
+        remaining -= best_len
+    return clusters
+
+
+def _pose_seen(seen, cx, cy, om):
+    gx, gy = int(cx // VOTE_CELL), int(cy // VOTE_CELL)
+    for dx in (-1, 0, 1):
+        for dy in (-1, 0, 1):
+            for px, py, pom in seen.get((gx + dx, gy + dy), ()):
+                d = abs(om - pom) % TAU
+                if min(d, TAU - d) > ROTATION_TOL:
+                    continue
+                if math.hypot(px - cx, py - cy) <= VOTE_CELL / 2:
+                    return True
+    seen[(gx, gy)].append((cx, cy, om))
+    return False
+
+
+def match(page_index, tmpl):
     if tmpl["n"] < 2:
         return []
 
-    vidx, posg = page_index
+    vidx = page_index["vidx"]
+    page_dots = page_index["dots"]
+    grid = page_index["grid"]
+    ink = page_index["ink"]
 
     votes = tmpl["votes"]
     if len(votes) > MAX_VOTERS:
-        votes = sorted(votes, key=lambda v: -v[0][1])[:MAX_VOTERS]
+        votes = sorted(votes, key=lambda v: -v.key.length_q)[:MAX_VOTERS]
 
-    min_votes = max(3, int(0.4 * len(votes)))
+    min_votes = max(3, int(QUORUM_FRACTION * len(votes)))
 
+    seen = defaultdict(list)
     acc = defaultdict(list)
     for (kind, len_q, color, sag_q), angle_tmpl, ux, uy in votes:
         for dq in (-1, 0, 1):
@@ -386,7 +542,7 @@ def match(page_index, tmpl, accept=RECALL_ACCEPT):
                         (cx, cy, om)
                     )
 
-    cand = []
+    props = []
     for gx, gy in list(acc.keys()):
         nbr = []
         for dx in (-1, 0, 1):
@@ -394,30 +550,47 @@ def match(page_index, tmpl, accept=RECALL_ACCEPT):
                 nbr += acc.get((gx + dx, gy + dy), [])
         if len(nbr) < min_votes:
             continue
-        grp = _dominant_omega(nbr)
-        if len(grp) < min_votes:
-            continue
-        cx = sum(v[0] for v in grp) / len(grp)
-        cy = sum(v[1] for v in grp) / len(grp)
-        om = (
-            math.atan2(
-                sum(math.sin(v[2]) for v in grp), sum(math.cos(v[2]) for v in grp)
+        for grp in _omega_clusters(nbr, min_votes):
+            cx = sum(v[0] for v in grp) / len(grp)
+            cy = sum(v[1] for v in grp) / len(grp)
+            om = (
+                math.atan2(
+                    sum(math.sin(v[2]) for v in grp), sum(math.cos(v[2]) for v in grp)
+                )
+                % TAU
             )
-            % TAU
-        )
-        score = _verify(cx, cy, om, tmpl, posg, max(POS_TOL, VOTE_CELL))
-        if score >= accept:
-            sfoot = _footprint_count(cx, cy, om, tmpl, posg, max(POS_TOL, VOTE_CELL))
-            if sfoot and score * tmpl["n"] / sfoot < MIN_PRECISION:
-                continue
-            cand.append(
-                {"cx": cx, "cy": cy, "om": om, "score": score, "votes": len(grp)}
-            )
+            props.append((len(grp), cx, cy, om))
 
-    cand.sort(key=lambda c: (-c["score"], -c["votes"]))
-    r2 = (tmpl["size"] * 0.5) ** 2
-    keep = []
-    for c in cand:
-        if all((c["cx"] - k["cx"]) ** 2 + (c["cy"] - k["cy"]) ** 2 > r2 for k in keep):
-            keep.append(c)
-    return keep
+    props.sort(key=lambda p: -p[0])
+    cand = []
+    for support, cx, cy, om in props:
+        if _pose_seen(seen, cx, cy, om):
+            continue
+        coarse, _ = _recall(
+            cx,
+            cy,
+            om,
+            tmpl,
+            page_dots,
+            ink,
+            stride=COARSE_STRIDE,
+            floor=RECALL_MIN - COARSE_SLACK,
+        )
+        if coarse < RECALL_MIN - COARSE_SLACK:
+            continue
+        recall, matched = _recall(cx, cy, om, tmpl, page_dots, ink, floor=RECALL_MIN)
+        if recall < RECALL_MIN:
+            continue
+        foot, expl = _footprint(cx, cy, om, tmpl, page_dots, grid)
+        cand.append(
+            {
+                "cx": cx,
+                "cy": cy,
+                "om": om,
+                "recall": recall,
+                "matched": matched,
+                "foot": foot,
+                "expl": expl,
+            }
+        )
+    return cand
