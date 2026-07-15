@@ -33,7 +33,7 @@ from imaging import (
     remove_background,
 )
 import vecmatch
-from tiles import evict_drawing, segments_for
+from tiles import evict_drawing, page_index_for, segments_for
 
 
 def _bake_template(drawing_id, pdf_bytes, page_index, box, bg=False):
@@ -1265,8 +1265,7 @@ class CountSymbols(AsyncTask):
 
     def run(self, payload, engine, progress):
         entries_data, manual_by_entry, drawing_id, pdf_bytes, page_index, bg = payload
-        page_segs = segments_for(drawing_id, page_index, pdf_bytes, bg)
-        page_index_data = vecmatch.build_page_index(page_segs)
+        page_index_data = page_index_for(drawing_id, page_index, pdf_bytes, bg)
         scale = DPI / 72.0
         total = len(entries_data)
         cands = []

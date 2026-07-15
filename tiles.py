@@ -68,6 +68,8 @@ _docs: dict = {}
 
 _seg_cache: dict = {}
 
+_pidx_cache: dict = {}
+
 
 def _doc_for(drawing_id: int, pdf_bytes: bytes, bg_on: bool):
     key = (drawing_id, bg_on)
@@ -86,10 +88,24 @@ def segments_for(drawing_id: int, page_index: int, pdf_bytes: bytes, bg: bool = 
     return segs
 
 
+def page_index_for(
+    drawing_id: int, page_index: int, pdf_bytes: bytes, bg: bool = False
+):
+    key = (drawing_id, page_index, bg, vecmatch.DOT_SPACING, vecmatch.GRID_CELL)
+    pidx = _pidx_cache.get(key)
+    if pidx is None:
+        segs = segments_for(drawing_id, page_index, pdf_bytes, bg)
+        pidx = vecmatch.build_page_index(segs)
+        _pidx_cache[key] = pidx
+    return pidx
+
+
 def evict_drawing(drawing_id: int, page_ids):
     tile_cache.evict_pages(page_ids)
     for key in [k for k in _seg_cache if k[0] == drawing_id]:
         del _seg_cache[key]
+    for key in [k for k in _pidx_cache if k[0] == drawing_id]:
+        del _pidx_cache[key]
     for bg in (False, True):
         _docs.pop((drawing_id, bg), None)
 
