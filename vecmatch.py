@@ -12,6 +12,8 @@ VOTE_CELL = 2.0
 ROTATION_TOL = 0.10
 COLOR_QUANT = 12.0
 MAX_VOTERS = 24
+VOTE_BUDGET = 50000
+VOTER_FLOOR = 6
 SAGITTA_QUANT = 1.0
 QUORUM_FRACTION = 0.25
 DOT_SPACING = 0.5
@@ -497,6 +499,27 @@ def _omega_clusters(votes, min_votes, max_clusters=4):
     return clusters
 
 
+def _voter_cost(voter, vidx):
+    k = voter.key
+    return sum(
+        len(vidx.get((k.kind, k.length_q + dq, k.color, k.sagitta_q + dsq), ()))
+        for dq in (-1, 0, 1)
+        for dsq in (-1, 0, 1)
+    )
+
+
+def _select_voters(votes, vidx):
+    cheapest_first = sorted((_voter_cost(v, vidx), i) for i, v in enumerate(votes))
+    kept = set()
+    spent = 0
+    for cost, i in cheapest_first:
+        if len(kept) >= VOTER_FLOOR and spent + cost > VOTE_BUDGET:
+            break
+        kept.add(i)
+        spent += cost
+    return [v for i, v in enumerate(votes) if i in kept]
+
+
 def _pose_seen(seen, cx, cy, om):
     gx, gy = int(cx // VOTE_CELL), int(cy // VOTE_CELL)
     for dx in (-1, 0, 1):
@@ -520,7 +543,7 @@ def match(page_index, tmpl):
     grid = page_index["grid"]
     ink = page_index["ink"]
 
-    votes = tmpl["votes"]
+    votes = _select_voters(tmpl["votes"], vidx)
     if len(votes) > MAX_VOTERS:
         votes = sorted(votes, key=lambda v: -v.key.length_q)[:MAX_VOTERS]
 
