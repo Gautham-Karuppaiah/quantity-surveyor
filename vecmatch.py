@@ -69,7 +69,7 @@ def _seg(kind, p1, p2, color, ctrl=(0.0, 0.0, 0.0, 0.0)):
     x2, y2 = p2
     dx, dy = x2 - x1, y2 - y1
     length = math.hypot(dx, dy)
-    if length < 1e-6:
+    if length < DOT_SPACING:
         return None
     return Seg(
         kind, (x1 + x2) / 2, (y1 + y2) / 2, math.atan2(dy, dx), length, color, *ctrl
@@ -172,6 +172,9 @@ def deserialize(data):
 
 
 def build_template(segs):
+    pruned = [s for s in segs if s.length >= DOT_SPACING]
+    if len(pruned) >= 2:
+        segs = pruned
     n = len(segs)
     cx = sum(s.mid_x for s in segs) / n
     cy = sum(s.mid_y for s in segs) / n
