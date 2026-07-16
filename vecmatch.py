@@ -251,11 +251,9 @@ def _curve_points(s):
 
 def _ink_color(s):
     stroke, fill = s.color
-    if stroke is not None:
-        return stroke
-    if fill is not None:
-        return fill
-    return (0, 0, 0)
+    if stroke is None and fill is None:
+        stroke = (0, 0, 0)
+    return (stroke, fill)
 
 
 def sample_dots(segs, spacing=None):
