@@ -72,6 +72,7 @@ from PyQt6.QtCore import (
     QTimer,
     QUrl,
     QEvent,
+    QStandardPaths,
 )
 
 if sys.platform.startswith("linux"):
@@ -1973,6 +1974,15 @@ class ExportPreflightDialog(QDialog):
             self.reject()
 
 
+def _projects_dir():
+    base = QStandardPaths.writableLocation(
+        QStandardPaths.StandardLocation.DocumentsLocation
+    )
+    path = os.path.join(base, "QS Projects")
+    os.makedirs(path, exist_ok=True)
+    return path
+
+
 class LandingWindow(QMainWindow):
     def __init__(self, controller: "AppController"):
         super().__init__()
@@ -2001,7 +2011,7 @@ class LandingWindow(QMainWindow):
 
     def _new_project(self):
         path, _ = QFileDialog.getSaveFileName(
-            self, "New Project", "", "QS Project (*.qsproj)"
+            self, "New Project", _projects_dir(), "QS Project (*.qsproj)"
         )
         if not path:
             return
@@ -2014,7 +2024,7 @@ class LandingWindow(QMainWindow):
 
     def _open_project(self):
         path, _ = QFileDialog.getOpenFileName(
-            self, "Open Project", "", "QS Project (*.qsproj)"
+            self, "Open Project", _projects_dir(), "QS Project (*.qsproj)"
         )
         if not path:
             return
