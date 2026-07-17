@@ -21,7 +21,6 @@ DIST_CAP = 1.25
 DIRECTION_WEIGHT = 2.0
 RECALL_MIN = 0.92
 GRADE_MIN = 0.85
-PRECISION_MIN = 0.0
 NOVELTY_MIN = 0.5
 COARSE_STRIDE = 5
 COARSE_SLACK = 0.15
@@ -521,10 +520,7 @@ def _footprint(cx, cy, om, s, tmpl, page_dots, grid, cell=None):
 
 
 def arbitrate(cands):
-    def prec0(c):
-        return len(c["expl"]) / len(c["foot"]) if c["foot"] else 1.0
-
-    cands = sorted(cands, key=lambda c: (-min(c["recall"], prec0(c)), -len(c["expl"])))
+    cands = sorted(cands, key=lambda c: (-len(c["expl"]), -c["grade"]))
     claimed = set()
     kept = []
     for c in cands:
@@ -534,12 +530,7 @@ def arbitrate(cands):
         novel = len(matched - claimed) / len(matched)
         if novel < NOVELTY_MIN:
             continue
-        foot = c["foot"] - claimed
-        expl = c["expl"] - claimed
-        prec = len(expl) / len(foot) if foot else 1.0
-        if prec < PRECISION_MIN:
-            continue
-        c["score"] = min(c["recall"], prec)
+        c["score"] = c["grade"]
         claimed |= matched | c["expl"]
         kept.append(c)
     return kept
