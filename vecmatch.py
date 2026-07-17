@@ -20,11 +20,16 @@ DOT_SPACING = 0.5
 DIST_CAP = 1.25
 DIRECTION_WEIGHT = 2.0
 RECALL_MIN = 0.92
-PRECISION_MIN = 0.7
+GRADE_MIN = 0.85
+PRECISION_MIN = 0.0
 NOVELTY_MIN = 0.5
 COARSE_STRIDE = 5
 COARSE_SLACK = 0.15
 GRID_CELL = 2.0
+REFINE_ITERS = 3
+SCALE_MIN = 0.75
+SCALE_MAX = 1.3
+SCALE_STEP = 0.1
 
 
 class Seg(NamedTuple):
@@ -351,6 +356,118 @@ def _nearest_ink(x, y, ang, col, dots, ink, cell=None):
     return best_i
 
 
+def _nearest_dist(x, y, ang, col, dots, ink, cell=None):
+    if cell is None:
+        cell = GRID_CELL
+    best = DIST_CAP
+    best_sq = best * best
+    best_i = -1
+    best_d = DIST_CAP
+    r = int(DIST_CAP // cell) + 1
+    gx, gy = int(x // cell), int(y // cell)
+    for gcx in range(gx - r, gx + r + 1):
+        for gcy in range(gy - r, gy + r + 1):
+            for i in ink.get((col, gcx, gcy), ()):
+                d = dots[i]
+                dx, dy = d[0] - x, d[1] - y
+                dist_sq = dx * dx + dy * dy
+                if dist_sq >= best_sq:
+                    continue
+                adiff = abs(d[2] - ang)
+                adiff = min(adiff, math.pi - adiff)
+                dist = math.sqrt(dist_sq)
+                cost = dist + DIRECTION_WEIGHT * adiff
+                if cost < best:
+                    best = cost
+                    best_sq = best * best
+                    best_i = i
+                    best_d = dist
+    return best_i, best_d
+
+
+def _solve3(m, v):
+    a, b, c = m[0]
+    d, e, f = m[1]
+    g, h, i = m[2]
+    det = a * (e * i - f * h) - b * (d * i - f * g) + c * (d * h - e * g)
+    if abs(det) < 1e-12:
+        return None
+    x = (
+        v[0] * (e * i - f * h) - b * (v[1] * i - f * v[2]) + c * (v[1] * h - e * v[2])
+    ) / det
+    y = (
+        a * (v[1] * i - f * v[2]) - v[0] * (d * i - f * g) + c * (d * v[2] - v[1] * g)
+    ) / det
+    z = (
+        a * (e * v[2] - v[1] * h) - b * (d * v[2] - v[1] * g) + v[0] * (d * h - e * g)
+    ) / det
+    return x, y, z
+
+
+def _refine(cx, cy, om, tmpl, page_dots, ink):
+    s = 1.0
+    ca, sa = math.cos(om), math.sin(om)
+    for _ in range(REFINE_ITERS):
+        A = [[1e-9, 0.0, 0.0], [0.0, 1e-9, 0.0], [0.0, 0.0, 1e-9]]
+        b = [0.0, 0.0, 0.0]
+        nm = 0
+        for ox, oy, ang, col in tmpl["dots"]:
+            rx = (ox * ca - oy * sa) * s
+            ry = (ox * sa + oy * ca) * s
+            X = cx + rx
+            Y = cy + ry
+            i = _nearest_ink(X, Y, (ang + om) % math.pi, col, page_dots, ink)
+            if i < 0:
+                continue
+            d = page_dots[i]
+            nx, ny = -math.sin(d[2]), math.cos(d[2])
+            rn = (d[0] - X) * nx + (d[1] - Y) * ny
+            row = (nx, ny, nx * rx + ny * ry)
+            for u in range(3):
+                b[u] += rn * row[u]
+                for w in range(3):
+                    A[u][w] += row[u] * row[w]
+            nm += 1
+        if nm < 4:
+            break
+        sol = _solve3(A, b)
+        if sol is None:
+            break
+        tx, ty, ds = sol
+        ds = max(-SCALE_STEP, min(SCALE_STEP, ds))
+        cx += tx
+        cy += ty
+        s = max(SCALE_MIN, min(SCALE_MAX, s * (1.0 + ds)))
+        if math.hypot(tx, ty) < 0.01 and abs(ds) < 0.005:
+            break
+    return cx, cy, s
+
+
+def _grade(cx, cy, om, s, tmpl, page_dots, ink):
+    ca, sa = math.cos(om), math.sin(om)
+    tdots = tmpl["dots"]
+    n = len(tdots)
+    if not n:
+        return 0.0, 0.0, set()
+    total = 0.0
+    hits = 0
+    matched = set()
+    for ox, oy, ang, col in tdots:
+        i, dist = _nearest_dist(
+            cx + (ox * ca - oy * sa) * s,
+            cy + (ox * sa + oy * ca) * s,
+            (ang + om) % math.pi,
+            col,
+            page_dots,
+            ink,
+        )
+        if i >= 0:
+            hits += 1
+            matched.add(i)
+            total += 1.0 - dist / DIST_CAP
+    return total / n, hits / n, matched
+
+
 def _recall(cx, cy, om, tmpl, page_dots, ink, stride=1, floor=0.0):
     ca, sa = math.cos(om), math.sin(om)
     tdots = tmpl["dots"][::stride] if stride > 1 else tmpl["dots"]
@@ -376,12 +493,12 @@ def _recall(cx, cy, om, tmpl, page_dots, ink, stride=1, floor=0.0):
     return hits / n, matched
 
 
-def _footprint(cx, cy, om, tmpl, page_dots, grid, cell=None):
+def _footprint(cx, cy, om, s, tmpl, page_dots, grid, cell=None):
     if cell is None:
         cell = GRID_CELL
     bx0, bx1 = tmpl["bx0"] - DIST_CAP, tmpl["bx1"] + DIST_CAP
     by0, by1 = tmpl["by0"] - DIST_CAP, tmpl["by1"] + DIST_CAP
-    R = math.hypot(max(abs(bx0), abs(bx1)), max(abs(by0), abs(by1)))
+    R = math.hypot(max(abs(bx0), abs(bx1)), max(abs(by0), abs(by1))) * s
     ca, sa = math.cos(-om), math.sin(-om)
     tdots = tmpl["dots"]
     tink = tmpl["ink"]
@@ -392,8 +509,8 @@ def _footprint(cx, cy, om, tmpl, page_dots, grid, cell=None):
             for i in grid.get((gx, gy), ()):
                 d = page_dots[i]
                 dx, dy = d[0] - cx, d[1] - cy
-                ux = dx * ca - dy * sa
-                uy = dx * sa + dy * ca
+                ux = (dx * ca - dy * sa) / s
+                uy = (dx * sa + dy * ca) / s
                 if not (bx0 <= ux <= bx1 and by0 <= uy <= by1):
                     continue
                 foot.add(i)
@@ -602,15 +719,18 @@ def match(page_index, tmpl):
         )
         if coarse < RECALL_MIN - COARSE_SLACK:
             continue
-        recall, matched = _recall(cx, cy, om, tmpl, page_dots, ink, floor=RECALL_MIN)
-        if recall < RECALL_MIN:
+        cx, cy, s = _refine(cx, cy, om, tmpl, page_dots, ink)
+        grade, recall, matched = _grade(cx, cy, om, s, tmpl, page_dots, ink)
+        if grade < GRADE_MIN:
             continue
-        foot, expl = _footprint(cx, cy, om, tmpl, page_dots, grid)
+        foot, expl = _footprint(cx, cy, om, s, tmpl, page_dots, grid)
         cand.append(
             {
                 "cx": cx,
                 "cy": cy,
                 "om": om,
+                "s": s,
+                "grade": grade,
                 "recall": recall,
                 "matched": matched,
                 "foot": foot,
