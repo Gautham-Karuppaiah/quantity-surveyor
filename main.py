@@ -2,6 +2,7 @@ import os
 import math
 import signal
 import sys
+import time
 from collections import deque
 
 
@@ -450,7 +451,6 @@ def start_add_legend_entry(controller, parent):
 class AppController(QObject):
     task_started = pyqtSignal(str)
     task_finished = pyqtSignal()
-    task_progress = pyqtSignal(int, int)
     tool_changed = pyqtSignal(object)
 
     def __init__(self, project: Project, session: Session | None = None):
@@ -504,13 +504,14 @@ class AppController(QObject):
             task.notify(self._project)
 
     def dispatch_async(self, task, label):
+        if self._thread is not None:
+            return
         self._session.commit()
         payload = task.prepare(self._project, self._session)
         worker = TaskWorker(task, payload, self._engine)
         thread = QThread()
         worker.moveToThread(thread)
         thread.started.connect(worker.run)
-        worker.progress.connect(self.task_progress)
         worker.finished.connect(thread.quit)
         thread.finished.connect(thread.deleteLater)
         thread.finished.connect(lambda: self._on_async_done(task, worker))
@@ -529,6 +530,10 @@ class AppController(QObject):
         self._thread = None
         self._worker = None
         self.task_finished.emit()
+
+    @property
+    def task_state(self):
+        return self._worker.state if self._worker else None
 
     def undo(self):
         page = self._project.active_page
@@ -2041,6 +2046,12 @@ class LandingWindow(QMainWindow):
         self.close()
 
 
+BUSY_SHOW_DELAY_MS = 300
+BUSY_MIN_VISIBLE_MS = 500
+BUSY_LABEL_DWELL_MS = 500
+BUSY_POLL_MS = 50
+
+
 class BusyDialog(QDialog):
     def __init__(self, parent: QWidget):
         super().__init__(parent)
@@ -2050,17 +2061,26 @@ class BusyDialog(QDialog):
 
         card = QFrame(self)
         card.setObjectName("busyCard")
-        self._label = QLabel("Working…", card)
-        self._label.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self._title = QLabel("Working…", card)
+        self._title.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self._phase = QLabel("", card)
+        self._phase.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self._phase.setFixedWidth(320)
+        self._counter = QLabel("", card)
+        self._counter.setObjectName("busySub")
+        self._counter.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self._counter.setFixedWidth(320)
         self._progress = QProgressBar(card)
         self._progress.setFixedWidth(260)
         self._progress.setTextVisible(False)
 
         card_layout = QVBoxLayout(card)
         card_layout.setContentsMargins(28, 24, 28, 24)
-        card_layout.setSpacing(16)
-        card_layout.addWidget(self._label)
-        card_layout.addWidget(self._progress)
+        card_layout.setSpacing(10)
+        card_layout.addWidget(self._title)
+        card_layout.addWidget(self._phase)
+        card_layout.addWidget(self._counter)
+        card_layout.addWidget(self._progress, alignment=Qt.AlignmentFlag.AlignHCenter)
 
         layout = QVBoxLayout(self)
         layout.setContentsMargins(0, 0, 0, 0)
@@ -2068,16 +2088,40 @@ class BusyDialog(QDialog):
 
         self.setStyleSheet(
             "#busyCard { background: palette(window); border-radius: 12px; }"
+            " #busySub { color: palette(mid); }"
         )
+        self._phase_text = ""
+        self._phase_changed = 0.0
 
     def start(self, label: str):
-        self._label.setText(label)
+        self._title.setText(label)
+        self._phase.setText("")
+        self._counter.setText("")
+        self._phase_text = ""
+        self._phase_changed = 0.0
         self._progress.setRange(0, 0)
         self.show()
 
-    def set_progress(self, current: int, total: int):
-        self._progress.setRange(0, total)
-        self._progress.setValue(current)
+    def update_from(self, state):
+        if state.total:
+            self._progress.setRange(0, state.total)
+            self._progress.setValue(min(state.done, state.total))
+        self._counter.setText(
+            self._counter.fontMetrics().elidedText(
+                state.counter, Qt.TextElideMode.ElideRight, 320
+            )
+        )
+        now = time.monotonic()
+        if state.label != self._phase_text and (
+            now - self._phase_changed >= BUSY_LABEL_DWELL_MS / 1000
+        ):
+            self._phase_text = state.label
+            self._phase_changed = now
+            self._phase.setText(
+                self._phase.fontMetrics().elidedText(
+                    state.label, Qt.TextElideMode.ElideRight, 320
+                )
+            )
 
     def stop(self):
         self.hide()
@@ -2160,10 +2204,21 @@ class MainWindow(QMainWindow):
         self.legend_panel._model.focus_changed.connect(self._update_focus)
 
         self._busy_dialog = BusyDialog(self)
+        self._busy_label = ""
+        self._busy_shown_at = 0.0
+        self._busy_show_timer = QTimer(self)
+        self._busy_show_timer.setSingleShot(True)
+        self._busy_show_timer.setInterval(BUSY_SHOW_DELAY_MS)
+        self._busy_show_timer.timeout.connect(self._show_busy)
+        self._busy_close_timer = QTimer(self)
+        self._busy_close_timer.setSingleShot(True)
+        self._busy_close_timer.timeout.connect(self._close_busy)
+        self._busy_poll = QTimer(self)
+        self._busy_poll.setInterval(BUSY_POLL_MS)
+        self._busy_poll.timeout.connect(self._poll_busy)
         self._switcher = LegendSwitcher(controller)
         controller.task_started.connect(self._on_task_started)
         controller.task_finished.connect(self._on_task_finished)
-        controller.task_progress.connect(self._on_task_progress)
 
         self._import_queue: deque[str] = deque()
         controller.task_finished.connect(self._drain_import_queue)
@@ -2303,13 +2358,40 @@ class MainWindow(QMainWindow):
         return bgr_to_qpixmap(img)
 
     def _on_task_started(self, label: str):
-        self.setWindowOpacity(0.7)
-        self._busy_dialog.start(label)
+        self._busy_label = label
+        self._busy_close_timer.stop()
+        if self._busy_dialog.isVisible():
+            self._busy_dialog.start(label)
+        else:
+            self._busy_show_timer.start()
 
-    def _on_task_progress(self, current: int, total: int):
-        self._busy_dialog.set_progress(current, total)
+    def _show_busy(self):
+        self.setWindowOpacity(0.7)
+        self._busy_dialog.start(self._busy_label)
+        self._busy_shown_at = time.monotonic()
+        self._busy_poll.start()
+        self._poll_busy()
+
+    def _poll_busy(self):
+        state = self._controller.task_state
+        if state is not None:
+            self._busy_dialog.update_from(state)
 
     def _on_task_finished(self):
+        if self._busy_show_timer.isActive():
+            self._busy_show_timer.stop()
+            return
+        if not self._busy_dialog.isVisible():
+            return
+        elapsed = (time.monotonic() - self._busy_shown_at) * 1000
+        remaining = int(BUSY_MIN_VISIBLE_MS - elapsed)
+        if remaining > 0:
+            self._busy_close_timer.start(remaining)
+        else:
+            self._close_busy()
+
+    def _close_busy(self):
+        self._busy_poll.stop()
         self._busy_dialog.stop()
         self.setWindowOpacity(1.0)
 

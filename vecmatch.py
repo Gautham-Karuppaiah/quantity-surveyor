@@ -643,7 +643,7 @@ def _pose_seen(seen, cx, cy, om):
     return False
 
 
-def match(page_index, tmpl):
+def match(page_index, tmpl, tick=None):
     if tmpl["n"] < 2:
         return []
 
@@ -695,7 +695,9 @@ def match(page_index, tmpl):
 
     props.sort(key=lambda p: -p[0])
     cand = []
-    for support, cx, cy, om in props:
+    for pi, (support, cx, cy, om) in enumerate(props):
+        if tick:
+            tick(pi + 1, len(props))
         if _pose_seen(seen, cx, cy, om):
             continue
         coarse, _ = _recall(

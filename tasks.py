@@ -198,6 +198,18 @@ class Command(Task):
         return False
 
 
+class ProgressState:
+    def __init__(self):
+        self.done = 0
+        self.total = 0
+        self.label = ""
+        self.counter = ""
+
+    def __call__(self, done, total):
+        self.done = done
+        self.total = total
+
+
 class AsyncTask:
     def prepare(self, project, session):
         return None
@@ -583,6 +595,7 @@ class ImportDrawing(AsyncTask):
                     height_pt=rect.height,
                 )
                 drawing.pages.append(page)
+                progress.counter = f"page {i + 1} of {total}"
                 progress(i + 1, total)
             session.flush()
             drawing_id = drawing.id
@@ -613,8 +626,12 @@ class RemoveBackground(AsyncTask):
     def run(self, payload, engine, progress):
         pdf_bytes, pages = payload
         nobg = remove_background(pdf_bytes)
+        progress.label = "Rendering previews…"
         doc = fitz.open(stream=nobg, filetype="pdf")
-        previews = {pid: render_preview_bytes(doc, pnum) for pid, pnum in pages}
+        previews = {}
+        for i, (pid, pnum) in enumerate(pages):
+            progress.counter = f"page {i + 1} of {len(pages)}"
+            previews[pid] = render_preview_bytes(doc, pnum)
         doc.close()
         return (nobg, previews)
 
@@ -1125,21 +1142,19 @@ class AssignBoxToGroup(Command):
 class TaskWorker(QObject):
     finished = pyqtSignal()
     error = pyqtSignal(str)
-    progress = pyqtSignal(int, int)
 
     def __init__(self, task, payload, engine):
         super().__init__()
         self._task = task
         self._payload = payload
         self._engine = engine
+        self.state = ProgressState()
         self.result = None
         self.ok = False
 
     def run(self):
         try:
-            self.result = self._task.run(
-                self._payload, self._engine, self.progress.emit
-            )
+            self.result = self._task.run(self._payload, self._engine, self.state)
             self.ok = True
         except Exception as e:
             self.error.emit(str(e))
@@ -1233,7 +1248,7 @@ class CountSymbols(AsyncTask):
                 )
                 sh, sw = img.shape[:2]
                 templates.append((s.template_data, sw, sh))
-            entries_data.append((entry_id, templates))
+            entries_data.append((entry_id, entry.label, templates))
         manual_by_entry = {}
         rows = (
             session.execute(
@@ -1265,26 +1280,42 @@ class CountSymbols(AsyncTask):
 
     def run(self, payload, engine, progress):
         entries_data, manual_by_entry, drawing_id, pdf_bytes, page_index, bg = payload
+        progress.label = "Reading page geometry…"
         page_index_data = page_index_for(drawing_id, page_index, pdf_bytes, bg)
         scale = DPI / 72.0
-        total = len(entries_data)
-        cands = []
-        for i, (entry_id, templates) in enumerate(entries_data):
-            for data, sw, sh in templates:
+        work = []
+        for ei, (entry_id, label, templates) in enumerate(entries_data):
+            for si, (data, sw, sh) in enumerate(templates):
                 tmpl_segs = vecmatch.deserialize(data)
                 if len(tmpl_segs) < 2:
                     continue
-                variants = (
-                    vecmatch.build_template(tmpl_segs),
-                    vecmatch.build_template(vecmatch.reflect_segs(tmpl_segs)),
-                )
-                for tmpl in variants:
-                    for c in vecmatch.match(page_index_data, tmpl):
-                        c["entry_id"] = entry_id
-                        c["sw"] = sw
-                        c["sh"] = sh
-                        cands.append(c)
-            progress(i + 1, total)
+                for segs in (tmpl_segs, vecmatch.reflect_segs(tmpl_segs)):
+                    work.append((entry_id, ei, label, si, len(templates), segs, sw, sh))
+        total = len(work) * 1000
+        cands = []
+        for wi, (entry_id, ei, label, si, sn, segs, sw, sh) in enumerate(work):
+            text = f"{label} — symbol {ei + 1} of {len(entries_data)}"
+            if sn > 1:
+                text += f", sample {si + 1} of {sn}"
+            progress.label = text
+            progress.counter = "looking for candidate spots…"
+            progress(wi * 1000, total)
+
+            def tick(done, spots, base=wi * 1000):
+                progress.counter = f"checked {done:,} of {spots:,} spots"
+                progress(base + done * 1000 // spots, total)
+
+            for c in vecmatch.match(
+                page_index_data, vecmatch.build_template(segs), tick
+            ):
+                c["entry_id"] = entry_id
+                c["sw"] = sw
+                c["sh"] = sh
+                cands.append(c)
+        if total:
+            progress.label = "Settling overlaps…"
+            progress.counter = ""
+            progress(total, total)
         results = []
         for c in vecmatch.arbitrate(cands):
             entry_id = c["entry_id"]
