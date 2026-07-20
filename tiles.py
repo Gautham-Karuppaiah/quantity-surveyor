@@ -68,7 +68,7 @@ _docs: dict = {}
 
 _seg_cache: dict = {}
 
-_pidx_cache: dict = {}
+_ink_index_cache: dict = {}
 
 
 def _doc_for(drawing_id: int, pdf_bytes: bytes, bg_on: bool):
@@ -78,8 +78,10 @@ def _doc_for(drawing_id: int, pdf_bytes: bytes, bg_on: bool):
     return _docs[key][0]
 
 
-def segments_for(drawing_id: int, page_index: int, pdf_bytes: bytes, bg: bool = False):
-    key = (drawing_id, page_index, bg)
+def segments_for(
+    drawing_id: int, page_index: int, pdf_bytes: bytes, bg_on: bool = False
+):
+    key = (drawing_id, page_index, bg_on)
     segs = _seg_cache.get(key)
     if segs is None:
         doc = fitz.open(stream=pdf_bytes, filetype="pdf")
@@ -88,24 +90,24 @@ def segments_for(drawing_id: int, page_index: int, pdf_bytes: bytes, bg: bool = 
     return segs
 
 
-def page_index_for(
-    drawing_id: int, page_index: int, pdf_bytes: bytes, bg: bool = False
+def ink_index_for(
+    drawing_id: int, page_index: int, pdf_bytes: bytes, bg_on: bool = False
 ):
-    key = (drawing_id, page_index, bg, vecmatch.DOT_SPACING, vecmatch.GRID_CELL)
-    pidx = _pidx_cache.get(key)
-    if pidx is None:
-        segs = segments_for(drawing_id, page_index, pdf_bytes, bg)
-        pidx = vecmatch.build_page_index(segs)
-        _pidx_cache[key] = pidx
-    return pidx
+    key = (drawing_id, page_index, bg_on, vecmatch.DOT_SPACING, vecmatch.GRID_CELL)
+    ink_index = _ink_index_cache.get(key)
+    if ink_index is None:
+        segs = segments_for(drawing_id, page_index, pdf_bytes, bg_on)
+        ink_index = vecmatch.build_ink_index(segs)
+        _ink_index_cache[key] = ink_index
+    return ink_index
 
 
 def evict_drawing(drawing_id: int, page_ids):
     tile_cache.evict_pages(page_ids)
     for key in [k for k in _seg_cache if k[0] == drawing_id]:
         del _seg_cache[key]
-    for key in [k for k in _pidx_cache if k[0] == drawing_id]:
-        del _pidx_cache[key]
+    for key in [k for k in _ink_index_cache if k[0] == drawing_id]:
+        del _ink_index_cache[key]
     for bg in (False, True):
         _docs.pop((drawing_id, bg), None)
 

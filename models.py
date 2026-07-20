@@ -31,7 +31,7 @@ class Drawing(Base):
 
     id: Mapped[int] = mapped_column(primary_key=True)
     name: Mapped[str]
-    last_page: Mapped[int] = mapped_column(default=0)
+    last_page_index: Mapped[int] = mapped_column("last_page", default=0)
     folder_id: Mapped[int | None] = mapped_column(
         ForeignKey("folders.id"), nullable=True
     )
@@ -42,16 +42,8 @@ class Drawing(Base):
     pages: Mapped[list["Page"]] = relationship(
         back_populates="drawing",
         cascade="all, delete-orphan",
-        order_by="Page.page_number",
+        order_by="Page.page_index",
     )
-
-    def __init__(self, **kwargs):
-        super().__init__(**kwargs)
-        self._init_transient()
-
-    @reconstructor
-    def _init_transient(self):
-        self.last_page_index: int = 0
 
 
 class Page(Base):
@@ -59,7 +51,7 @@ class Page(Base):
 
     id: Mapped[int] = mapped_column(primary_key=True)
     drawing_id: Mapped[int] = mapped_column(ForeignKey("drawings.id"))
-    page_number: Mapped[int]
+    page_index: Mapped[int] = mapped_column("page_number")
     preview_data: Mapped[bytes] = mapped_column(LargeBinary, deferred=True)
     preview_nobg_data: Mapped[bytes | None] = mapped_column(
         LargeBinary, deferred=True, nullable=True

@@ -335,32 +335,6 @@ def _nearest_ink(x, y, ang, col, dots, ink, cell=None):
     best = DIST_CAP
     best_sq = best * best
     best_i = -1
-    r = int(DIST_CAP // cell) + 1
-    gx, gy = int(x // cell), int(y // cell)
-    for gcx in range(gx - r, gx + r + 1):
-        for gcy in range(gy - r, gy + r + 1):
-            for i in ink.get((col, gcx, gcy), ()):
-                d = dots[i]
-                dx, dy = d[0] - x, d[1] - y
-                dist_sq = dx * dx + dy * dy
-                if dist_sq >= best_sq:
-                    continue
-                adiff = abs(d[2] - ang)
-                adiff = min(adiff, math.pi - adiff)
-                cost = math.sqrt(dist_sq) + DIRECTION_WEIGHT * adiff
-                if cost < best:
-                    best = cost
-                    best_sq = best * best
-                    best_i = i
-    return best_i
-
-
-def _nearest_dist(x, y, ang, col, dots, ink, cell=None):
-    if cell is None:
-        cell = GRID_CELL
-    best = DIST_CAP
-    best_sq = best * best
-    best_i = -1
     best_d = DIST_CAP
     r = int(DIST_CAP // cell) + 1
     gx, gy = int(x // cell), int(y // cell)
@@ -415,7 +389,7 @@ def _refine(cx, cy, om, tmpl, page_dots, ink):
             ry = (ox * sa + oy * ca) * s
             X = cx + rx
             Y = cy + ry
-            i = _nearest_ink(X, Y, (ang + om) % math.pi, col, page_dots, ink)
+            i, _ = _nearest_ink(X, Y, (ang + om) % math.pi, col, page_dots, ink)
             if i < 0:
                 continue
             d = page_dots[i]
@@ -452,7 +426,7 @@ def _grade(cx, cy, om, s, tmpl, page_dots, ink):
     hits = 0
     matched = set()
     for ox, oy, ang, col in tdots:
-        i, dist = _nearest_dist(
+        i, dist = _nearest_ink(
             cx + (ox * ca - oy * sa) * s,
             cy + (ox * sa + oy * ca) * s,
             (ang + om) % math.pi,
@@ -476,7 +450,7 @@ def _recall(cx, cy, om, tmpl, page_dots, ink, stride=1, floor=0.0):
     hits = 0
     matched = set()
     for k, (ox, oy, ang, col) in enumerate(tdots):
-        i = _nearest_ink(
+        i, _ = _nearest_ink(
             cx + ox * ca - oy * sa,
             cy + ox * sa + oy * ca,
             (ang + om) % math.pi,
@@ -513,7 +487,7 @@ def _footprint(cx, cy, om, s, tmpl, page_dots, grid, cell=None):
                 if not (bx0 <= ux <= bx1 and by0 <= uy <= by1):
                     continue
                 foot.add(i)
-                j = _nearest_ink(ux, uy, (d[2] - om) % math.pi, d[3], tdots, tink)
+                j, _ = _nearest_ink(ux, uy, (d[2] - om) % math.pi, d[3], tdots, tink)
                 if j >= 0:
                     expl.add(i)
     return foot, expl
@@ -568,7 +542,7 @@ def _index_votes(segs):
     return idx
 
 
-def build_page_index(page_segs):
+def build_ink_index(page_segs):
     dots = sample_dots(page_segs)
     return {
         "vidx": _index_votes(page_segs),
@@ -643,14 +617,14 @@ def _pose_seen(seen, cx, cy, om):
     return False
 
 
-def match(page_index, tmpl, tick=None):
+def match(ink_index, tmpl, tick=None):
     if tmpl["n"] < 2:
         return []
 
-    vidx = page_index["vidx"]
-    page_dots = page_index["dots"]
-    grid = page_index["grid"]
-    ink = page_index["ink"]
+    vidx = ink_index["vidx"]
+    page_dots = ink_index["dots"]
+    grid = ink_index["grid"]
+    ink = ink_index["ink"]
 
     votes = _select_voters(tmpl["votes"], vidx)
     if len(votes) > MAX_VOTERS:
@@ -694,7 +668,7 @@ def match(page_index, tmpl, tick=None):
             props.append((len(grp), cx, cy, om))
 
     props.sort(key=lambda p: -p[0])
-    cand = []
+    cands = []
     for pi, (support, cx, cy, om) in enumerate(props):
         if tick:
             tick(pi + 1, len(props))
@@ -717,7 +691,7 @@ def match(page_index, tmpl, tick=None):
         if grade < GRADE_MIN:
             continue
         foot, expl = _footprint(cx, cy, om, s, tmpl, page_dots, grid)
-        cand.append(
+        cands.append(
             {
                 "cx": cx,
                 "cy": cy,
@@ -730,4 +704,4 @@ def match(page_index, tmpl, tick=None):
                 "expl": expl,
             }
         )
-    return cand
+    return cands

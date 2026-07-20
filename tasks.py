@@ -33,36 +33,17 @@ from imaging import (
     remove_background,
 )
 import vecmatch
-from tiles import evict_drawing, page_index_for, segments_for
+from tiles import evict_drawing, ink_index_for, segments_for
 
 
-def _bake_template(drawing_id, pdf_bytes, page_index, box, bg=False):
+def _bake_template(drawing_id, pdf_bytes, page_index, box, bg_on=False):
     x, y, w, h = box
-    segs = segments_for(drawing_id, page_index, pdf_bytes, bg)
+    segs = segments_for(drawing_id, page_index, pdf_bytes, bg_on)
     scale = 72.0 / DPI
     box_pt = (x * scale, y * scale, (x + w) * scale, (y + h) * scale)
     inside, edge = vecmatch.segments_in_box_split(segs, box_pt)
     data = vecmatch.serialize(inside) if len(inside) >= 2 else None
     return data, inside, edge
-
-
-def _zone_counts(page, entries: list) -> dict:
-    if not page or not page.zones or not page.markers:
-        return {}
-    contours = {
-        zone.id: np.array(zone.points, dtype=np.float32).reshape(-1, 1, 2)
-        for zone in page.zones
-    }
-    counts = {}
-    for marker in page.markers:
-        cx = marker.x + marker.w / 2
-        cy = marker.y + marker.h / 2
-        for zone in page.zones:
-            key = (zone.id, marker.legend_entry_id)
-            counts.setdefault(key, 0)
-            if cv2.pointPolygonTest(contours[zone.id], (cx, cy), False) >= 0:
-                counts[key] += 1
-    return counts
 
 
 def _centroid(points) -> tuple:
@@ -139,7 +120,7 @@ def _untracked_count(page) -> int:
     return n
 
 
-def load_page(page: Page, session: Session) -> None:
+def load_page_data(page: Page, session: Session) -> None:
     _ = page.drawing.pdf_data
     _ = page.preview_data
     _ = page.markers
@@ -248,6 +229,34 @@ class ExtractLegend(AsyncTask):
         project.notify_legend_reset()
 
 
+def _sample_payload(project, bg_on):
+    page = project.active_page
+    drawing = page.drawing
+    bg_on = bg_on and drawing.pdf_nobg_data is not None
+    pdf_bytes = drawing.pdf_nobg_data if bg_on else drawing.pdf_data
+    return (drawing.id, pdf_bytes, page.page_index, bg_on)
+
+
+def _bake_sample(payload, image_bgr, box):
+    drawing_id, pdf_bytes, page_index, bg_on = payload
+    clean = tight_crop(image_bgr)
+    mask = (clean.min(axis=2) < WHITE_THRESHOLD).astype(np.uint8) * 255
+    _, img_buf = cv2.imencode(".png", clean)
+    _, mask_buf = cv2.imencode(".png", mask)
+    template, inside, edge = _bake_template(
+        drawing_id, pdf_bytes, page_index, box, bg_on
+    )
+    return (
+        clean,
+        mask,
+        img_buf.tobytes(),
+        mask_buf.tobytes(),
+        template,
+        inside,
+        edge,
+    )
+
+
 class SetLegendSample(AsyncTask):
     def __init__(
         self, entry: LegendEntry, image_bgr: np.ndarray, box: tuple, bg_on: bool = False
@@ -258,30 +267,10 @@ class SetLegendSample(AsyncTask):
         self._bg_on = bg_on
 
     def prepare(self, project, session):
-        page = project.active_page
-        drawing = page.drawing
-        bg = self._bg_on and drawing.pdf_nobg_data is not None
-        pdf_bytes = drawing.pdf_nobg_data if bg else drawing.pdf_data
-        return (drawing.id, pdf_bytes, page.page_number, bg)
+        return _sample_payload(project, self._bg_on)
 
     def run(self, payload, engine, progress):
-        drawing_id, pdf_bytes, page_index, bg = payload
-        clean = tight_crop(self._image_bgr)
-        mask = (clean.min(axis=2) < WHITE_THRESHOLD).astype(np.uint8) * 255
-        _, img_buf = cv2.imencode(".png", clean)
-        _, mask_buf = cv2.imencode(".png", mask)
-        template, inside, edge = _bake_template(
-            drawing_id, pdf_bytes, page_index, self._box, bg
-        )
-        return (
-            clean,
-            mask,
-            img_buf.tobytes(),
-            mask_buf.tobytes(),
-            template,
-            inside,
-            edge,
-        )
+        return _bake_sample(payload, self._image_bgr, self._box)
 
     def apply(self, project, session, result):
         clean, mask, img_data, mask_data, template, inside, edge = result
@@ -312,30 +301,10 @@ class AddLegendEntryFromSample(AsyncTask):
         self._bg_on = bg_on
 
     def prepare(self, project, session):
-        page = project.active_page
-        drawing = page.drawing
-        bg = self._bg_on and drawing.pdf_nobg_data is not None
-        pdf_bytes = drawing.pdf_nobg_data if bg else drawing.pdf_data
-        return (drawing.id, pdf_bytes, page.page_number, bg)
+        return _sample_payload(project, self._bg_on)
 
     def run(self, payload, engine, progress):
-        drawing_id, pdf_bytes, page_index, bg = payload
-        clean = tight_crop(self._image_bgr)
-        mask = (clean.min(axis=2) < WHITE_THRESHOLD).astype(np.uint8) * 255
-        _, img_buf = cv2.imencode(".png", clean)
-        _, mask_buf = cv2.imencode(".png", mask)
-        template, inside, edge = _bake_template(
-            drawing_id, pdf_bytes, page_index, self._box, bg
-        )
-        return (
-            clean,
-            mask,
-            img_buf.tobytes(),
-            mask_buf.tobytes(),
-            template,
-            inside,
-            edge,
-        )
+        return _bake_sample(payload, self._image_bgr, self._box)
 
     def apply(self, project, session, result):
         clean, mask, img_data, mask_data, template, inside, edge = result
@@ -433,7 +402,6 @@ class LoadProject(Task):
     def execute(self, project, session):
         drawings = list(session.scalars(select(Drawing)))
         for drawing in drawings:
-            drawing.last_page_index = drawing.last_page
             project.add_drawing(drawing)
 
         legend_entries = list(session.scalars(select(LegendEntry)))
@@ -475,7 +443,7 @@ class LoadProject(Task):
             active_drawing.last_page_index, len(active_drawing.pages) - 1
         )
         page = active_drawing.pages[last_page_index]
-        load_page(page, session)
+        load_page_data(page, session)
         project.active_page = page
 
 
@@ -485,9 +453,8 @@ class SwitchPage(Task):
 
     def execute(self, project, session):
         if self._page.pixmap is None:
-            load_page(self._page, session)
+            load_page_data(self._page, session)
         drawing = self._page.drawing
-        drawing.last_page = self._page.page_number
         drawing.last_page_index = drawing.pages.index(self._page)
         project.active_page = self._page
 
@@ -503,8 +470,8 @@ class SwitchDrawing(Task):
         )
         page = self._drawing.pages[last_page_index]
         if page.pixmap is None:
-            load_page(page, session)
-        self._drawing.last_page = page.page_number
+            load_page_data(page, session)
+        self._drawing.last_page_index = last_page_index
         project.active_page = page
 
 
@@ -556,14 +523,14 @@ class RemoveDrawing(Task):
         session.delete(drawing)
         session.flush()
         evict_drawing(drawing_id, page_ids)
-        for pid in page_ids:
-            project.invalidate_page_counts(pid)
+        for page_id in page_ids:
+            project.invalidate_page_counts(page_id)
 
         if was_active and next_drawing is not None:
             idx = min(next_drawing.last_page_index, len(next_drawing.pages) - 1)
             page = next_drawing.pages[idx]
             if page.pixmap is None:
-                load_page(page, session)
+                load_page_data(page, session)
             project.active_drawing = next_drawing
             project.active_page = page
 
@@ -573,10 +540,10 @@ class RemoveDrawing(Task):
 
 class ImportDrawing(AsyncTask):
     def __init__(self, path: str):
-        self.path = path
+        self._path = path
 
     def prepare(self, project, session):
-        return self.path
+        return self._path
 
     def run(self, payload, engine, progress):
         with open(payload, "rb") as f:
@@ -589,7 +556,7 @@ class ImportDrawing(AsyncTask):
             for i in range(total):
                 rect = doc[i].rect
                 page = Page(
-                    page_number=i,
+                    page_index=i,
                     preview_data=render_preview_bytes(doc, i),
                     width_pt=rect.width,
                     height_pt=rect.height,
@@ -605,12 +572,11 @@ class ImportDrawing(AsyncTask):
 
     def apply(self, project, session, result):
         drawing = session.get(Drawing, result)
-        drawing.last_page_index = 0
         project.add_drawing(drawing)
         project.active_drawing = drawing
         if drawing.pages:
             first_page = drawing.pages[0]
-            load_page(first_page, session)
+            load_page_data(first_page, session)
             project.active_page = first_page
 
 
@@ -620,7 +586,7 @@ class RemoveBackground(AsyncTask):
 
     def prepare(self, project, session):
         drawing = session.get(Drawing, self._drawing_id)
-        pages = [(p.id, p.page_number) for p in drawing.pages]
+        pages = [(p.id, p.page_index) for p in drawing.pages]
         return (drawing.pdf_data, pages)
 
     def run(self, payload, engine, progress):
@@ -629,9 +595,9 @@ class RemoveBackground(AsyncTask):
         progress.label = "Rendering previews…"
         doc = fitz.open(stream=nobg, filetype="pdf")
         previews = {}
-        for i, (pid, pnum) in enumerate(pages):
+        for i, (page_id, page_index) in enumerate(pages):
             progress.counter = f"page {i + 1} of {len(pages)}"
-            previews[pid] = render_preview_bytes(doc, pnum)
+            previews[page_id] = render_preview_bytes(doc, page_index)
         doc.close()
         return (nobg, previews)
 
@@ -639,8 +605,8 @@ class RemoveBackground(AsyncTask):
         nobg, previews = result
         drawing = session.get(Drawing, self._drawing_id)
         drawing.pdf_nobg_data = nobg
-        for pid, data in previews.items():
-            page = session.get(Page, pid)
+        for page_id, data in previews.items():
+            page = session.get(Page, page_id)
             if page is not None:
                 page.preview_nobg_data = data
 
@@ -672,45 +638,49 @@ class ExportProject(Task):
             if not building:
                 building = "Unassigned"
             key = (building, floor)
-            fd = floor_acc.get(key)
-            if fd is None:
-                fd = {
+            floor_data = floor_acc.get(key)
+            if floor_data is None:
+                floor_data = {
                     "zones": {},
                     "zone_order": [],
                     "unzoned": defaultdict(int),
                     "unzoned_any": False,
                     "has_zones": False,
                 }
-                floor_acc[key] = fd
+                floor_acc[key] = floor_data
             counts, groups = _page_data(box.page)
             zones = groups.get(box.id, [])
             for zone in zones:
                 has_zones = True
-                fd["has_zones"] = True
-                acc = fd["zones"].get(zone.name)
-                if acc is None:
-                    acc = defaultdict(int)
-                    fd["zones"][zone.name] = acc
-                    fd["zone_order"].append(zone.name)
-                for e in entries:
-                    acc[e.id] += counts.get(("zone", zone.id, e.id), 0)
+                floor_data["has_zones"] = True
+                zone_counts = floor_data["zones"].get(zone.name)
+                if zone_counts is None:
+                    zone_counts = defaultdict(int)
+                    floor_data["zones"][zone.name] = zone_counts
+                    floor_data["zone_order"].append(zone.name)
+                for entry in entries:
+                    zone_counts[entry.id] += counts.get(("zone", zone.id, entry.id), 0)
             box_unzoned = {
-                e.id: counts.get(("section", box.id, e.id), 0) for e in entries
+                entry.id: counts.get(("section", box.id, entry.id), 0)
+                for entry in entries
             }
             if any(box_unzoned.values()):
-                fd["unzoned_any"] = True
-            for eid, v in box_unzoned.items():
-                fd["unzoned"][eid] += v
+                floor_data["unzoned_any"] = True
+            for entry_id, count in box_unzoned.items():
+                floor_data["unzoned"][entry_id] += count
 
         floor_rows: dict = defaultdict(list)
-        for (building, floor), fd in floor_acc.items():
-            for zone_name in fd["zone_order"]:
+        for (building, floor), floor_data in floor_acc.items():
+            for zone_name in floor_data["zone_order"]:
                 floor_rows[(building, floor)].append(
-                    (zone_name, dict(fd["zones"][zone_name]))
+                    (zone_name, dict(floor_data["zones"][zone_name]))
                 )
-            if not fd["has_zones"] or fd["unzoned_any"]:
+            if not floor_data["has_zones"] or floor_data["unzoned_any"]:
                 floor_rows[(building, floor)].append(
-                    ("(unzoned)" if fd["has_zones"] else "", dict(fd["unzoned"]))
+                    (
+                        "(unzoned)" if floor_data["has_zones"] else "",
+                        dict(floor_data["unzoned"]),
+                    )
                 )
 
         def _child_groups(parent_id):
@@ -719,17 +689,26 @@ class ExportProject(Task):
             ]
 
         building_order: list = []
-        for bg in [s for s in sections if s.parent_id is None and s.geometry is None]:
+        for building_group in [
+            s for s in sections if s.parent_id is None and s.geometry is None
+        ]:
             floors = []
-            if (bg.name, "") in floor_rows:
-                floors.append(("", floor_rows[(bg.name, "")]))
-            for fg in _child_groups(bg.id):
-                if (bg.name, fg.name) in floor_rows:
-                    floors.append((fg.name, floor_rows[(bg.name, fg.name)]))
+            if (building_group.name, "") in floor_rows:
+                floors.append(("", floor_rows[(building_group.name, "")]))
+            for floor_group in _child_groups(building_group.id):
+                if (building_group.name, floor_group.name) in floor_rows:
+                    floors.append(
+                        (
+                            floor_group.name,
+                            floor_rows[(building_group.name, floor_group.name)],
+                        )
+                    )
             if floors:
-                building_order.append((bg.name, floors))
+                building_order.append((building_group.name, floors))
         unassigned = [
-            (f, rows) for (b, f), rows in floor_rows.items() if b == "Unassigned"
+            (floor, rows)
+            for (building, floor), rows in floor_rows.items()
+            if building == "Unassigned"
         ]
         if unassigned:
             building_order.append(("Unassigned", unassigned))
@@ -777,67 +756,69 @@ class ExportProject(Task):
 
         label_cols = ["AREA", "floor"] + (["zone"] if has_zones else [])
         first_col = len(label_cols)
-        for c, label in enumerate(label_cols + [e.label for e in entries]):
-            ws.write(0, c, label, header_fmt)
+        for col, label in enumerate(label_cols + [entry.label for entry in entries]):
+            ws.write(0, col, label, header_fmt)
 
         row_vals: dict = {}
 
-        def write_leaf(r, building, floor, zone_label, cd):
-            ws.write(r, 0, building, label_fmt)
-            ws.write(r, 1, floor, label_fmt)
+        def write_leaf(row, building, floor, zone_label, counts):
+            ws.write(row, 0, building, label_fmt)
+            ws.write(row, 1, floor, label_fmt)
             if has_zones:
-                ws.write(r, 2, zone_label, label_fmt)
-            for c, e in enumerate(entries):
-                v = cd.get(e.id, 0)
-                ws.write(r, first_col + c, v if v else "", cell_fmt)
-            row_vals[r] = cd
+                ws.write(row, 2, zone_label, label_fmt)
+            for offset, entry in enumerate(entries):
+                count = counts.get(entry.id, 0)
+                ws.write(row, first_col + offset, count if count else "", cell_fmt)
+            row_vals[row] = counts
 
-        def write_total(r, label, source_rows, fmt, lbl_fmt):
-            ws.merge_range(r, 0, r, first_col - 1, label, lbl_fmt)
+        def write_total(row, label, source_rows, fmt, lbl_fmt):
+            ws.merge_range(row, 0, row, first_col - 1, label, lbl_fmt)
             totals: dict = {}
-            for c, e in enumerate(entries):
-                col = first_col + c
-                cells = ",".join(xl_rowcol_to_cell(sr, col) for sr in source_rows)
-                val = sum(row_vals[sr].get(e.id, 0) for sr in source_rows)
-                ws.write_formula(r, col, f"=SUM({cells})", fmt, val)
-                totals[e.id] = val
-            row_vals[r] = totals
+            for offset, entry in enumerate(entries):
+                col = first_col + offset
+                cells = ",".join(
+                    xl_rowcol_to_cell(src_row, col) for src_row in source_rows
+                )
+                val = sum(row_vals[src_row].get(entry.id, 0) for src_row in source_rows)
+                ws.write_formula(row, col, f"=SUM({cells})", fmt, val)
+                totals[entry.id] = val
+            row_vals[row] = totals
 
-        r = 1
+        row = 1
         building_reps: list = []
         for building, floors in building_order:
             floor_reps: list = []
             for floor, rows in floors:
                 leaf_rows: list = []
-                for zone_label, cd in rows:
-                    write_leaf(r, building, floor, zone_label, cd)
-                    leaf_rows.append(r)
-                    r += 1
+                for zone_label, counts in rows:
+                    write_leaf(row, building, floor, zone_label, counts)
+                    leaf_rows.append(row)
+                    row += 1
                 if len(leaf_rows) >= 2:
                     write_total(
-                        r,
+                        row,
                         f"{floor} TOTAL" if floor else "TOTAL",
                         leaf_rows,
                         sub_fmt,
                         sub_lbl,
                     )
-                    floor_reps.append(r)
-                    r += 1
+                    floor_reps.append(row)
+                    row += 1
                 else:
                     floor_reps.append(leaf_rows[0])
             if len(floor_reps) >= 2:
-                write_total(r, f"{building} TOTAL", floor_reps, sub_fmt, sub_lbl)
-                building_reps.append(r)
-                r += 1
+                write_total(row, f"{building} TOTAL", floor_reps, sub_fmt, sub_lbl)
+                building_reps.append(row)
+                row += 1
             else:
                 building_reps.append(floor_reps[0])
 
         if building_reps:
-            write_total(r, "GRAND TOTAL", building_reps, grand_fmt, grand_lbl)
+            write_total(row, "GRAND TOTAL", building_reps, grand_fmt, grand_lbl)
         else:
-            ws.merge_range(r, 0, r, first_col - 1, "GRAND TOTAL", grand_lbl)
-            for c in range(len(entries)):
-                ws.write(r, first_col + c, 0, grand_fmt)
+            ws.merge_range(row, 0, row, first_col - 1, "GRAND TOTAL", grand_lbl)
+            for offset in range(len(entries)):
+                ws.write(row, first_col + offset, 0, grand_fmt)
 
         ws.set_column(0, 0, 18)
         ws.set_column(1, first_col - 1, 14)
@@ -973,6 +954,10 @@ class AddSectionBox(Command):
         self._page = page
         self._parent = parent
         self._section = Section(name=name, geometry=json.dumps(points))
+
+    @property
+    def section(self) -> Section:
+        return self._section
 
     def execute(self, project, session):
         self._page.sections.append(self._section)
@@ -1240,17 +1225,17 @@ class CountSymbols(AsyncTask):
         for entry_id in self._entry_ids:
             entry = session.get(LegendEntry, entry_id)
             templates = []
-            for s in entry.samples:
-                if not s.template_data:
+            for sample in entry.samples:
+                if not sample.template_data:
                     continue
                 img = cv2.imdecode(
-                    np.frombuffer(s.image_data, np.uint8), cv2.IMREAD_COLOR
+                    np.frombuffer(sample.image_data, np.uint8), cv2.IMREAD_COLOR
                 )
-                sh, sw = img.shape[:2]
-                templates.append((s.template_data, sw, sh))
+                sample_h, sample_w = img.shape[:2]
+                templates.append((sample.template_data, sample_w, sample_h))
             entries_data.append((entry_id, entry.label, templates))
         manual_by_entry = {}
-        rows = (
+        manual_markers = (
             session.execute(
                 select(Marker).where(
                     Marker.page_id == self._page_id,
@@ -1261,74 +1246,99 @@ class CountSymbols(AsyncTask):
             .scalars()
             .all()
         )
-        for m in rows:
-            manual_by_entry.setdefault(m.legend_entry_id, []).append(
-                (m.x, m.y, m.w, m.h)
+        for marker in manual_markers:
+            manual_by_entry.setdefault(marker.legend_entry_id, []).append(
+                (marker.x, marker.y, marker.w, marker.h)
             )
         page = session.get(Page, self._page_id)
         drawing = page.drawing
-        bg = self._bg_on and drawing.pdf_nobg_data is not None
-        pdf_bytes = drawing.pdf_nobg_data if bg else drawing.pdf_data
+        bg_on = self._bg_on and drawing.pdf_nobg_data is not None
+        pdf_bytes = drawing.pdf_nobg_data if bg_on else drawing.pdf_data
         return (
             entries_data,
             manual_by_entry,
             drawing.id,
             pdf_bytes,
-            page.page_number,
-            bg,
+            page.page_index,
+            bg_on,
         )
 
     def run(self, payload, engine, progress):
-        entries_data, manual_by_entry, drawing_id, pdf_bytes, page_index, bg = payload
+        entries_data, manual_by_entry, drawing_id, pdf_bytes, page_index, bg_on = (
+            payload
+        )
         progress.label = "Reading page geometry…"
-        page_index_data = page_index_for(drawing_id, page_index, pdf_bytes, bg)
+        ink_index = ink_index_for(drawing_id, page_index, pdf_bytes, bg_on)
         scale = DPI / 72.0
         work = []
-        for ei, (entry_id, label, templates) in enumerate(entries_data):
-            for si, (data, sw, sh) in enumerate(templates):
+        for entry_idx, (entry_id, label, templates) in enumerate(entries_data):
+            for sample_idx, (data, sample_w, sample_h) in enumerate(templates):
                 tmpl_segs = vecmatch.deserialize(data)
                 if len(tmpl_segs) < 2:
                     continue
                 for segs in (tmpl_segs, vecmatch.reflect_segs(tmpl_segs)):
-                    work.append((entry_id, ei, label, si, len(templates), segs, sw, sh))
+                    work.append(
+                        (
+                            entry_id,
+                            entry_idx,
+                            label,
+                            sample_idx,
+                            len(templates),
+                            segs,
+                            sample_w,
+                            sample_h,
+                        )
+                    )
         total = len(work) * 1000
         cands = []
-        for wi, (entry_id, ei, label, si, sn, segs, sw, sh) in enumerate(work):
-            text = f"{label} — symbol {ei + 1} of {len(entries_data)}"
-            if sn > 1:
-                text += f", sample {si + 1} of {sn}"
+        for work_idx, (
+            entry_id,
+            entry_idx,
+            label,
+            sample_idx,
+            sample_count,
+            segs,
+            sample_w,
+            sample_h,
+        ) in enumerate(work):
+            text = f"{label} - symbol {entry_idx + 1} of {len(entries_data)}"
+            if sample_count > 1:
+                text += f", sample {sample_idx + 1} of {sample_count}"
             progress.label = text
             progress.counter = "looking for candidate spots…"
-            progress(wi * 1000, total)
+            progress(work_idx * 1000, total)
 
-            def tick(done, spots, base=wi * 1000):
+            def tick(done, spots, base=work_idx * 1000):
                 progress.counter = f"checked {done:,} of {spots:,} spots"
                 progress(base + done * 1000 // spots, total)
 
-            for c in vecmatch.match(
-                page_index_data, vecmatch.build_template(segs), tick
-            ):
-                c["entry_id"] = entry_id
-                c["sw"] = sw
-                c["sh"] = sh
-                cands.append(c)
+            for cand in vecmatch.match(ink_index, vecmatch.build_template(segs), tick):
+                cand["entry_id"] = entry_id
+                cand["sample_w"] = sample_w
+                cand["sample_h"] = sample_h
+                cands.append(cand)
         if total:
             progress.label = "Settling overlaps…"
             progress.counter = ""
             progress(total, total)
         results = []
-        for c in vecmatch.arbitrate(cands):
-            entry_id = c["entry_id"]
-            w = max(round(c["sw"] * 1.1), 1)
-            h = max(round(c["sh"] * 1.1), 1)
-            x1 = round(c["cx"] * scale - w / 2)
-            y1 = round(c["cy"] * scale - h / 2)
+        for cand in vecmatch.arbitrate(cands):
+            entry_id = cand["entry_id"]
+            w = max(round(cand["sample_w"] * 1.1), 1)
+            h = max(round(cand["sample_h"] * 1.1), 1)
+            x1 = round(cand["cx"] * scale - w / 2)
+            y1 = round(cand["cy"] * scale - h / 2)
             if any(
-                x1 < mx + mw and x1 + w > mx and y1 < my + mh and y1 + h > my
-                for (mx, my, mw, mh) in manual_by_entry.get(entry_id, [])
+                x1 < manual_x + manual_w
+                and x1 + w > manual_x
+                and y1 < manual_y + manual_h
+                and y1 + h > manual_y
+                for (manual_x, manual_y, manual_w, manual_h) in manual_by_entry.get(
+                    entry_id, []
+                )
             ):
                 continue
-            results.append((entry_id, x1, y1, w, h, c["score"]))
+            results.append((entry_id, x1, y1, w, h, cand["score"]))
         return results
 
     def apply(self, project, session, result):

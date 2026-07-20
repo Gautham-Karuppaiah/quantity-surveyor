@@ -70,12 +70,6 @@ def bgr_to_qpixmap(arr: np.ndarray) -> QPixmap:
     return QPixmap.fromImage(qimg)
 
 
-def thicken_lines(pixmap: QPixmap) -> QPixmap:
-    arr = qpixmap_to_bgr(pixmap)
-    # arr = cv2.erode(arr, np.ones((2, 2), np.uint8))
-    return bgr_to_qpixmap(arr)
-
-
 def render_page_bgr(pdf_bytes: bytes, page_index: int, dpi: int = DPI) -> np.ndarray:
     doc = fitz.open(stream=pdf_bytes, filetype="pdf")
     try:

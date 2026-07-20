@@ -128,6 +128,7 @@ from tasks import (
     DeleteSection,
     TaskWorker,
     CountSymbols,
+    _box_assignment,
     _section_counts,
     _section_groups,
     _untracked_count,
@@ -201,6 +202,14 @@ def _entry_color(legend_entry_id: int) -> QColor:
     return QColor.fromHsvF(hue, 0.9, 0.85)
 
 
+def _marker_counts(page) -> dict:
+    counts = {}
+    if page:
+        for marker in page.markers:
+            counts[marker.legend_entry_id] = counts.get(marker.legend_entry_id, 0) + 1
+    return counts
+
+
 class PolygonGesture:
     cursor = Qt.CursorShape.CrossCursor
 
@@ -235,7 +244,7 @@ class PolygonGesture:
 
     def on_double_click(self, pos: QPointF):
         if self._points:
-            self._points.pop()  # remove duplicate from preceding press event
+            self._points.pop()
         if len(self._points) >= 3:
             self._canvas.clear_polygon_preview()
             self._on_complete([[p.x(), p.y()] for p in self._points])
@@ -285,15 +294,6 @@ def start_draw_zone_rect(controller, parent):
     controller.set_tool(RectGesture(on_complete=on_complete), name="draw_zone_rect")
 
 
-def _box_assignment(box) -> tuple[str, str]:
-    parent = box.parent
-    if parent is None:
-        return ("", "")
-    if parent.parent_id is None:
-        return (parent.name, "")
-    return (parent.parent.name, parent.name)
-
-
 def _box_group_label(box) -> str:
     building, floor = _box_assignment(box)
     if not building:
@@ -324,7 +324,7 @@ def start_draw_section(controller, parent):
         cmd = AddSectionBox(page, points)
         controller.dispatch(cmd)
         controller.set_tool(None)
-        edit_section(controller, cmd._section, parent)
+        edit_section(controller, cmd.section, parent)
 
     controller.set_tool(RectGesture(on_complete=on_complete), name="draw_section")
 
@@ -418,9 +418,9 @@ def start_set_symbol(controller):
                     entry,
                     qpixmap_to_bgr(crop),
                     _rect_to_box(rect),
-                    controller.canvas._bg_on,
+                    controller.canvas.bg_on,
                 ),
-                "Reading symbol...",
+                "Reading symbol…",
             )
 
     controller.set_tool(RectGesture(on_complete=on_complete), name="set_symbol")
@@ -439,9 +439,9 @@ def start_add_legend_entry(controller, parent):
                     label.strip(),
                     qpixmap_to_bgr(crop),
                     _rect_to_box(rect),
-                    controller.canvas._bg_on,
+                    controller.canvas.bg_on,
                 ),
-                "Reading symbol...",
+                "Reading symbol…",
             )
         controller.set_tool(None)
 
@@ -639,7 +639,12 @@ class PDFViewer(QGraphicsView):
             bool(buttons & Qt.MouseButton.LeftButton) and self._active_tool is None
         )
 
-    def show_page(self, page):
+    @property
+    def bg_on(self) -> bool:
+        return self._bg_on
+
+    def show_page(self, page, bg_on: bool = False):
+        self._bg_on = bg_on
         self.load_source(page)
         self.set_markers(page.markers)
         self.set_zones(page.zones)
@@ -719,7 +724,7 @@ class PDFViewer(QGraphicsView):
         self._base = QImage()
         self._base.loadFromData(preview)
         self._source = PageSource(
-            page.id, drawing.id, page.page_number, pdf_bytes, bg_on
+            page.id, drawing.id, page.page_index, pdf_bytes, bg_on
         )
         self._scene.setSceneRect(0, 0, self._source.scene_w, self._source.scene_h)
 
@@ -1154,7 +1159,7 @@ class DrawingsPanel(QDockWidget):
             d_item.setData(0, Qt.ItemDataRole.UserRole, drawing)
             if len(drawing.pages) > 1:
                 for page in drawing.pages:
-                    p_item = QTreeWidgetItem([f"Page {page.page_number + 1}"])
+                    p_item = QTreeWidgetItem([f"Page {page.page_index + 1}"])
                     p_item.setData(0, Qt.ItemDataRole.UserRole, page)
                     self._mark_page(p_item, page)
                     self._add_boxes(p_item, page)
@@ -1322,14 +1327,6 @@ class LegendModel(QAbstractItemModel):
                 [Qt.ItemDataRole.DisplayRole],
             )
 
-    def _marker_counts(self):
-        page = self._project.active_page
-        counts = {}
-        if page:
-            for m in page.markers:
-                counts[m.legend_entry_id] = counts.get(m.legend_entry_id, 0) + 1
-        return counts
-
     def index(self, row, col, parent=QModelIndex()):
         if not self.hasIndex(row, col, parent):
             return QModelIndex()
@@ -1365,7 +1362,7 @@ class LegendModel(QAbstractItemModel):
         obj = index.internalPointer()
         if role == Qt.ItemDataRole.DisplayRole:
             if isinstance(obj, LegendEntry):
-                count = self._marker_counts().get(obj.id, 0)
+                count = _marker_counts(self._project.active_page).get(obj.id, 0)
                 return f"{obj.label}  ({count})"
             if isinstance(obj, Sample):
                 i = obj.legend_entry.samples.index(obj)
@@ -1439,6 +1436,10 @@ class LegendPanel(QDockWidget):
         container = QWidget()
         container.setLayout(layout)
         self.setWidget(container)
+
+    @property
+    def model(self) -> LegendModel:
+        return self._model
 
     def selected_entry(self) -> "LegendEntry | None":
         index = self._tree.currentIndex()
@@ -1520,19 +1521,11 @@ class LegendSwitcher(QWidget):
         layout.setContentsMargins(0, 0, 0, 0)
         layout.addWidget(self._list)
 
-    def _marker_counts(self):
-        page = self._project.active_page
-        counts = {}
-        if page:
-            for m in page.markers:
-                counts[m.legend_entry_id] = counts.get(m.legend_entry_id, 0) + 1
-        return counts
-
     def popup(self):
         entries = self._project.legend_entries
         if not entries:
             return
-        counts = self._marker_counts()
+        counts = _marker_counts(self._project.active_page)
         self._list.clear()
         for entry in entries:
             item = QListWidgetItem(f"{entry.label}  ({counts.get(entry.id, 0)})")
@@ -1586,7 +1579,7 @@ class LegendSwitcher(QWidget):
             self._project.active_legend_entry = entry
 
 
-class ZoneCountsPanel(QDockWidget):
+class CountsPanel(QDockWidget):
     def __init__(self, controller: "AppController"):
         super().__init__("Counts")
         self._project = controller.project
@@ -1854,7 +1847,7 @@ class SectionsPanel(QDockWidget):
         return item
 
     def _box_item(self, box: Section) -> QTreeWidgetItem:
-        page_no = box.page.page_number + 1 if box.page is not None else "?"
+        page_no = box.page.page_index + 1 if box.page is not None else "?"
         item = QTreeWidgetItem([f"Page {page_no}"])
         item.setData(0, Qt.ItemDataRole.UserRole, box)
         return item
@@ -1885,7 +1878,7 @@ class SectionsPanel(QDockWidget):
 
 def _page_label(page) -> str:
     name = page.drawing.name if page.drawing is not None else "?"
-    return f"{name} — Page {page.page_number + 1}"
+    return f"{name} - Page {page.page_index + 1}"
 
 
 class UntrackedBanner(QFrame):
@@ -1912,7 +1905,7 @@ class UntrackedBanner(QFrame):
 
     def show_for(self, count: int):
         self._label.setText(
-            f"⚠ {count} marker{'s' if count != 1 else ''} outside every area — "
+            f"⚠ {count} marker{'s' if count != 1 else ''} outside every area, "
             "excluded from the export. Draw a section around them to include them."
         )
         self.show()
@@ -1933,7 +1926,7 @@ class ExportPreflightDialog(QDialog):
         if untracked:
             total = sum(n for _, n in untracked)
             head = QTreeWidgetItem(
-                [f"⚠ {total} markers outside every area — excluded from the export"]
+                [f"⚠ {total} markers outside every area, excluded from the export"]
             )
             for page, n in untracked:
                 child = QTreeWidgetItem([f"{_page_label(page)}  ({n})"])
@@ -2137,7 +2130,7 @@ class MainWindow(QMainWindow):
         self._project = controller.project
         self._project_path = project_path
 
-        self.setWindowTitle(f"QS Automation — {project_path}")
+        self.setWindowTitle(f"QS Automation - {project_path}")
         self.resize(1200, 900)
 
         self.viewer = PDFViewer()
@@ -2165,10 +2158,8 @@ class MainWindow(QMainWindow):
         self.legend_panel = LegendPanel(controller)
         self.addDockWidget(Qt.DockWidgetArea.RightDockWidgetArea, self.legend_panel)
 
-        self.zone_counts_panel = ZoneCountsPanel(controller)
-        self.addDockWidget(
-            Qt.DockWidgetArea.BottomDockWidgetArea, self.zone_counts_panel
-        )
+        self.counts_panel = CountsPanel(controller)
+        self.addDockWidget(Qt.DockWidgetArea.BottomDockWidgetArea, self.counts_panel)
 
         self._stats_label = QLabel("")
         self._bg_checkbox = QCheckBox("Remove background")
@@ -2201,7 +2192,7 @@ class MainWindow(QMainWindow):
         self.viewer.escape_pressed.connect(self._controller.cancel_tool)
         self._controller.tool_changed.connect(self._update_marker_preview)
         self._project.active_legend_entry_changed.connect(self._update_marker_preview)
-        self.legend_panel._model.focus_changed.connect(self._update_focus)
+        self.legend_panel.model.focus_changed.connect(self._update_focus)
 
         self._busy_dialog = BusyDialog(self)
         self._busy_label = ""
@@ -2305,10 +2296,10 @@ class MainWindow(QMainWindow):
         self._switcher.popup()
 
     def _update_focus(self, *args):
-        self.viewer.set_focused_ids(self.legend_panel._model.soloed_ids())
+        self.viewer.set_focused_ids(self.legend_panel.model.soloed_ids())
 
     def _toggle_solo_active(self, *args):
-        self.legend_panel._model.toggle_solo(self._project.active_legend_entry)
+        self.legend_panel.model.toggle_solo(self._project.active_legend_entry)
 
     def _toggle_background(self, checked):
         page = self._project.active_page
@@ -2402,8 +2393,9 @@ class MainWindow(QMainWindow):
         self._bg_checkbox.setChecked(want_bg)
         self._bg_checkbox.blockSignals(False)
         if page:
-            self.viewer._bg_on = want_bg and page.drawing.pdf_nobg_data is not None
-            self.viewer.show_page(page)
+            self.viewer.show_page(
+                page, want_bg and page.drawing.pdf_nobg_data is not None
+            )
         else:
             self.viewer.clear()
         self._update_marker_preview()
@@ -2421,7 +2413,7 @@ class MainWindow(QMainWindow):
             return
         total = len(page.markers)
         untracked = _untracked_count(page)
-        text = f"{page.drawing.name} · p{page.page_number + 1} · {total} symbols"
+        text = f"{page.drawing.name} · p{page.page_index + 1} · {total} symbols"
         if untracked:
             text += f" · {untracked} untracked"
         self._stats_label.setText(text)
@@ -2445,8 +2437,8 @@ class MainWindow(QMainWindow):
             return
         entry_ids = [e.id for e in entries]
         self._controller.dispatch_async(
-            CountSymbols(page.id, entry_ids, self._controller.canvas._bg_on),
-            "Counting symbols...",
+            CountSymbols(page.id, entry_ids, self._controller.canvas.bg_on),
+            "Counting symbols…",
         )
 
     def _add_marker_mode(self):
