@@ -20,6 +20,7 @@ DOT_SPACING = 0.5
 DIST_CAP = 1.25
 DIRECTION_WEIGHT = 2.0
 RECALL_MIN = 0.92
+RECALL_FLOOR = 0.60
 GRADE_MIN = 0.85
 NOVELTY_MIN = 0.5
 COARSE_STRIDE = 5
@@ -684,7 +685,10 @@ def match(ink_index, tmpl, tick=None):
         if coarse < RECALL_MIN - COARSE_SLACK:
             continue
         cx, cy, s = _refine(cx, cy, om, tmpl, page_dots, ink)
-        grade, recall, matched = _grade(cx, cy, om, s, tmpl, page_dots, ink)
+        coverage, recall, matched = _grade(cx, cy, om, s, tmpl, page_dots, ink)
+        if recall < RECALL_FLOOR:
+            continue
+        grade = coverage / recall
         if grade < GRADE_MIN:
             continue
         foot, expl = _footprint(cx, cy, om, s, tmpl, page_dots, grid)
