@@ -30,6 +30,11 @@ REFINE_MAX_ITERS = 3
 FIT_SCALE_MIN = 0.75
 FIT_SCALE_MAX = 1.3
 FIT_SCALE_STEP_CAP = 0.1
+VERIFY_MIDPOINT_TOL_PT = 0.6
+VERIFY_LENGTH_TOL_PT = 0.3
+VERIFY_ANGLE_TOL_RAD = math.radians(3.0)
+VERIFY_GRID_CELL_PT = 2.0
+STAMP_MIN_POPULATION = 5
 
 
 class Seg(NamedTuple):
@@ -254,11 +259,15 @@ def _curve_points(s):
     return p0, c1, c2, p3
 
 
-def _ink_color(s):
-    stroke, fill = s.color
+def _norm_color(color):
+    stroke, fill = color
     if stroke is None and fill is None:
         stroke = (0, 0, 0)
     return (stroke, fill)
+
+
+def _ink_color(s):
+    return _norm_color(s.color)
 
 
 def sample_dots(segs, spacing=None):
@@ -508,6 +517,76 @@ def arbitrate(cands):
     return kept
 
 
+def seg_index(segs):
+    idx = defaultdict(list)
+    for s in segs:
+        idx[
+            (
+                s.kind,
+                _ink_color(s),
+                int(s.mid_x // VERIFY_GRID_CELL_PT),
+                int(s.mid_y // VERIFY_GRID_CELL_PT),
+            )
+        ].append(s)
+    return idx
+
+
+def verify_cand(c, elems, sidx):
+    ca, sa = math.cos(c["om"]), math.sin(c["om"])
+    sc = c["s"]
+    miss = []
+    res = []
+    for k, e in enumerate(elems):
+        kind, ox, oy, tang, tlen = e[0], e[1], e[2], e[3], e[4]
+        col = _norm_color(e[5])
+        X = c["cx"] + (ox * ca - oy * sa) * sc
+        Y = c["cy"] + (ox * sa + oy * ca) * sc
+        ang = (tang + c["om"]) % math.pi
+        ln = tlen * sc
+        gx, gy = int(X // VERIFY_GRID_CELL_PT), int(Y // VERIFY_GRID_CELL_PT)
+        best = -1.0
+        for dgx in (-1, 0, 1):
+            for dgy in (-1, 0, 1):
+                for p in sidx.get((kind, col, gx + dgx, gy + dgy), ()):
+                    dx, dy = p.mid_x - X, p.mid_y - Y
+                    d = math.hypot(dx, dy)
+                    if d > VERIFY_MIDPOINT_TOL_PT:
+                        continue
+                    if abs(p.length - ln) > VERIFY_LENGTH_TOL_PT:
+                        continue
+                    ad = abs(p.angle % math.pi - ang)
+                    ad = min(ad, math.pi - ad)
+                    if ad > VERIFY_ANGLE_TOL_RAD:
+                        continue
+                    if best < 0 or d < best:
+                        best = d
+        if best < 0:
+            miss.append(k)
+        else:
+            res.append(best)
+    return miss, res
+
+
+def verify_exact(cands, page_segs):
+    sidx = seg_index(page_segs)
+    for c in cands:
+        miss, res = verify_cand(c, c["elems"], sidx)
+        c["exact_n"] = len(c["elems"])
+        c["exact_miss"] = miss
+        c["exact_res"] = res
+
+
+def stamp_filter(cands):
+    if len(cands) < STAMP_MIN_POPULATION:
+        return cands, []
+    fracs = sorted(1.0 - len(c["exact_miss"]) / c["exact_n"] for c in cands)
+    if fracs[len(fracs) // 2] < 1.0:
+        return cands, []
+    kept = [c for c in cands if not c["exact_miss"]]
+    demoted = [c for c in cands if c["exact_miss"]]
+    return kept, demoted
+
+
 def reflect_segs(segs):
     return [
         Seg(
@@ -642,9 +721,9 @@ def match(ink_index, tmpl, tick=None):
                     cx = mid_x - (ux * ca - uy * sa)
                     cy = mid_y - (ux * sa + uy * ca)
                     om = (angle_page - angle_tmpl) % TAU
-                    acc[(round(cx / VOTE_GRID_CELL_PT), round(cy / VOTE_GRID_CELL_PT))].append(
-                        (cx, cy, om)
-                    )
+                    acc[
+                        (round(cx / VOTE_GRID_CELL_PT), round(cy / VOTE_GRID_CELL_PT))
+                    ].append((cx, cy, om))
 
     props = []
     for gx, gy in list(acc.keys()):
@@ -703,6 +782,7 @@ def match(ink_index, tmpl, tick=None):
                 "matched": matched,
                 "foot": foot,
                 "expl": expl,
+                "elems": tmpl["elems"],
             }
         )
     return cands

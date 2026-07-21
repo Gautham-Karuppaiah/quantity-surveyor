@@ -1321,8 +1321,21 @@ class CountSymbols(AsyncTask):
             progress.label = "Settling overlaps…"
             progress.counter = ""
             progress(total, total)
+        kept = vecmatch.arbitrate(cands)
+        if kept:
+            progress.label = "Verifying exact geometry…"
+            vecmatch.verify_exact(
+                kept, segments_for(drawing_id, page_index, pdf_bytes, bg_on)
+            )
+            by_entry = defaultdict(list)
+            for cand in kept:
+                by_entry[cand["entry_id"]].append(cand)
+            kept = []
+            for entry_cands in by_entry.values():
+                good, demoted = vecmatch.stamp_filter(entry_cands)
+                kept.extend(good)
         results = []
-        for cand in vecmatch.arbitrate(cands):
+        for cand in kept:
             entry_id = cand["entry_id"]
             w = max(round(cand["sample_w"] * 1.1), 1)
             h = max(round(cand["sample_h"] * 1.1), 1)
