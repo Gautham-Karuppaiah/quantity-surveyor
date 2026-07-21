@@ -93,7 +93,7 @@ def segments_for(
 def ink_index_for(
     drawing_id: int, page_index: int, pdf_bytes: bytes, bg_on: bool = False
 ):
-    key = (drawing_id, page_index, bg_on, vecmatch.DOT_SPACING, vecmatch.GRID_CELL)
+    key = (drawing_id, page_index, bg_on, vecmatch.DOT_SAMPLE_SPACING_PT, vecmatch.INK_GRID_CELL_PT)
     ink_index = _ink_index_cache.get(key)
     if ink_index is None:
         segs = segments_for(drawing_id, page_index, pdf_bytes, bg_on)
