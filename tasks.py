@@ -1312,10 +1312,12 @@ class CountSymbols(AsyncTask):
                 progress.counter = f"checked {done:,} of {spots:,} spots"
                 progress(base + done * 1000 // spots, total)
 
-            for cand in vecmatch.match(ink_index, vecmatch.build_template(segs), tick):
+            tmpl = vecmatch.build_template(segs)
+            for cand in vecmatch.match(ink_index, tmpl, tick):
                 cand["entry_id"] = entry_id
                 cand["sample_w"] = sample_w
                 cand["sample_h"] = sample_h
+                cand["chains"] = tmpl["chains"]
                 cands.append(cand)
         if total:
             progress.label = "Settling overlaps…"
@@ -1323,17 +1325,8 @@ class CountSymbols(AsyncTask):
             progress(total, total)
         kept = vecmatch.arbitrate(cands)
         if kept:
-            progress.label = "Verifying exact geometry…"
-            vecmatch.verify_exact(
-                kept, segments_for(drawing_id, page_index, pdf_bytes, bg_on)
-            )
-            by_entry = defaultdict(list)
-            for cand in kept:
-                by_entry[cand["entry_id"]].append(cand)
-            kept = []
-            for entry_cands in by_entry.values():
-                good, demoted = vecmatch.stamp_filter(entry_cands)
-                kept.extend(good)
+            progress.label = "Verifying structure…"
+            kept = [c for c in kept if vecmatch.chains_present(c, ink_index)]
         results = []
         for cand in kept:
             entry_id = cand["entry_id"]

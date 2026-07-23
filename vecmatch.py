@@ -26,6 +26,18 @@ MIN_NOVEL_INK_FRACTION = 0.5
 COARSE_DOT_STRIDE = 5
 COARSE_RECALL_SLACK = 0.15
 INK_GRID_CELL_PT = 2.0
+GLUE_PT = 0.02
+POINT_EPS_PT = (
+    0.06  # below half the 0.12pt lattice quantum: a collapsed zero-size curve
+)
+LATTICE_MAX_PT = 0.15
+LATTICE_MIN_PT = 0.004
+LATTICE_STEP_PT = 0.0005
+LATTICE_CHANCE_FRACTION = 0.05
+HATCH_MIN_LINES = 5
+FILL_ROLES = {
+    "hatch"
+}  # only hatch is excluded from structural chains; declared fill stays
 REFINE_MAX_ITERS = 3
 FIT_SCALE_MIN = 0.75
 FIT_SCALE_MAX = 1.3
@@ -181,6 +193,178 @@ def deserialize(data):
     ]
 
 
+def lattice_fit(segs):
+    vals = []
+    for s in segs:
+        if s.kind != "l":
+            continue
+        for v in (abs(s.length * math.cos(s.angle)), abs(s.length * math.sin(s.angle))):
+            if v > 0.02:
+                vals.append(v)
+    if len(vals) < 6:
+        return None
+    g = LATTICE_MAX_PT
+    while g >= LATTICE_MIN_PT:
+        r = sum(min(v % g, g - v % g) for v in vals) / len(vals)
+        if r < LATTICE_CHANCE_FRACTION * g / 4:
+            return g
+        g -= LATTICE_STEP_PT
+    return None
+
+
+def hatch_families(segs, g):
+    order = sorted(
+        (i for i, s in enumerate(segs) if s.kind == "l"), key=lambda i: -segs[i].length
+    )
+    fams = []
+    for i in order:
+        s = segs[i]
+        a = s.angle % math.pi
+        tol = math.atan(2 * g / s.length)
+        best = None
+        for f in fams:
+            d = abs(a - f["ang"])
+            d = min(d, math.pi - d)
+            if d <= tol + f["tol"] and (best is None or d < best[1]):
+                best = (f, d)
+        if best:
+            best[0]["idx"].append(i)
+        else:
+            fams.append({"ang": a, "tol": tol, "idx": [i]})
+    for f in fams:
+        vx = vy = 0.0
+        for i in f["idx"]:
+            s = segs[i]
+            vx += s.length * math.cos(2 * (s.angle % math.pi))
+            vy += s.length * math.sin(2 * (s.angle % math.pi))
+        ang = (math.atan2(vy, vx) / 2) % math.pi
+        sin_a, cos_a = math.sin(ang), math.cos(ang)
+        rhos = sorted(segs[i].mid_x * sin_a - segs[i].mid_y * cos_a for i in f["idx"])
+        lines = [rhos[0]]
+        for r in rhos[1:]:
+            if r - lines[-1] > g / 6:
+                lines.append(r)
+        pitch = sorted(lines[k + 1] - lines[k] for k in range(len(lines) - 1))
+        f["fill"] = len(lines) >= HATCH_MIN_LINES and pitch[-1] <= DOT_SAMPLE_SPACING_PT
+    return fams
+
+
+def classify_fill(segs):
+    "Label each template stroke: struct / hatch / declared. Only hatch is 'fill'."
+    g = lattice_fit(segs)
+    fams = hatch_families(segs, g if g else 0.02)
+    roles = ["struct"] * len(segs)
+    for i, s in enumerate(segs):
+        if s.color and s.color[1] is not None:
+            roles[i] = "declared"
+    for f in fams:
+        if f["fill"]:
+            for i in f["idx"]:
+                if roles[i] == "struct":
+                    roles[i] = "hatch"
+    return roles
+
+
+def _seg_ends(s):
+    hx = math.cos(s.angle) * s.length / 2
+    hy = math.sin(s.angle) * s.length / 2
+    return [(s.mid_x - hx, s.mid_y - hy), (s.mid_x + hx, s.mid_y + hy)]
+
+
+def chains_of(segs):
+    "Group end-connected strokes into maximal polylines (walking closed rings too)."
+    node = {}
+    for s in segs:
+        for p in _seg_ends(s):
+            node.setdefault((round(p[0] / GLUE_PT), round(p[1] / GLUE_PT)), len(node))
+    deg = defaultdict(int)
+    adj = defaultdict(list)
+    for k, s in enumerate(segs):
+        a, b = (
+            node[(round(p[0] / GLUE_PT), round(p[1] / GLUE_PT))] for p in _seg_ends(s)
+        )
+        deg[a] += 1
+        deg[b] += 1
+        adj[a].append((k, b))
+        adj[b].append((k, a))
+    out = []
+    used = set()
+    for start in range(len(node)):
+        if deg[start] == 2:
+            continue
+        for e0, nxt in adj[start]:
+            if e0 in used:
+                continue
+            used.add(e0)
+            run = [e0]
+            cur, prev = nxt, e0
+            while deg[cur] == 2:
+                nex = next((e for e in adj[cur] if e[0] != prev), None)
+                if nex is None or nex[0] in used:
+                    break
+                used.add(nex[0])
+                run.append(nex[0])
+                prev, cur = nex[0], nex[1]
+            out.append(run)
+    for k, s in enumerate(segs):
+        if k in used:
+            continue
+        used.add(k)
+        run = [k]
+        a, b = (
+            node[(round(p[0] / GLUE_PT), round(p[1] / GLUE_PT))] for p in _seg_ends(s)
+        )
+        cur, prev = b, k
+        while cur != a:
+            nex = next((e for e in adj[cur] if e[0] != prev and e[0] not in used), None)
+            if nex is None:
+                break
+            used.add(nex[0])
+            run.append(nex[0])
+            prev, cur = nex[0], nex[1]
+        out.append(run)
+    return out
+
+
+def _is_point(dots):
+    "A chain that samples to one spot (a collapsed zero-size curve) is not structure."
+    xs = [d[0] for d in dots]
+    ys = [d[1] for d in dots]
+    return max(xs) - min(xs) < POINT_EPS_PT and max(ys) - min(ys) < POINT_EPS_PT
+
+
+def build_chains(segs, cx, cy):
+    "The template's chains, centred like its dots; each tagged fill (all-hatch) or structural."
+    roles = classify_fill(segs)
+    chains = []
+    for run in chains_of(segs):
+        dots = [
+            (x - cx, y - cy, ang, col)
+            for x, y, ang, col in sample_dots([segs[k] for k in run])
+        ]
+        if _is_point(dots):
+            continue
+        chains.append({"dots": dots, "fill": all(roles[k] in FILL_ROLES for k in run)})
+    return chains
+
+
+def chains_present(c, ink_index):
+    "True iff every structural chain of the match has ink present at the pose (no threshold)."
+    page_dots, ink = ink_index["dots"], ink_index["ink"]
+    ca, sa = math.cos(c["om"]), math.sin(c["om"])
+    s = c["s"]
+    for ch in c["chains"]:
+        if ch["fill"]:
+            continue
+        for ox, oy, ang, col in ch["dots"]:
+            x = c["cx"] + (ox * ca - oy * sa) * s
+            y = c["cy"] + (ox * sa + oy * ca) * s
+            i, _ = _nearest_ink(x, y, (ang + c["om"]) % math.pi, col, page_dots, ink)
+            if i < 0:
+                return False
+    return True
+
+
 def build_template(segs):
     n = len(segs)
     cx = sum(s.mid_x for s in segs) / n
@@ -225,6 +409,7 @@ def build_template(segs):
         "ink": _ink_grid(dots),
         "cx": cx,
         "cy": cy,
+        "chains": build_chains(segs, cx, cy),
         "elems": elems,
         "votes": votes,
         "n": n,
