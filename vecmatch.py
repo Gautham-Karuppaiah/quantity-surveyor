@@ -27,17 +27,13 @@ COARSE_DOT_STRIDE = 5
 COARSE_RECALL_SLACK = 0.15
 INK_GRID_CELL_PT = 2.0
 GLUE_PT = 0.02
-POINT_EPS_PT = (
-    0.06  # below half the 0.12pt lattice quantum: a collapsed zero-size curve
-)
+POINT_EPS_PT = 0.06
 LATTICE_MAX_PT = 0.15
 LATTICE_MIN_PT = 0.004
 LATTICE_STEP_PT = 0.0005
 LATTICE_CHANCE_FRACTION = 0.05
 HATCH_MIN_LINES = 5
-FILL_ROLES = {
-    "hatch"
-}  # only hatch is excluded from structural chains; declared fill stays
+FILL_ROLES = {"hatch"}
 REFINE_MAX_ITERS = 3
 FIT_SCALE_MIN = 0.75
 FIT_SCALE_MAX = 1.3
@@ -250,7 +246,6 @@ def hatch_families(segs, g):
 
 
 def classify_fill(segs):
-    "Label each template stroke: struct / hatch / declared. Only hatch is 'fill'."
     g = lattice_fit(segs)
     fams = hatch_families(segs, g if g else 0.02)
     roles = ["struct"] * len(segs)
@@ -272,7 +267,6 @@ def _seg_ends(s):
 
 
 def chains_of(segs):
-    "Group end-connected strokes into maximal polylines (walking closed rings too)."
     node = {}
     for s in segs:
         for p in _seg_ends(s):
@@ -327,14 +321,12 @@ def chains_of(segs):
 
 
 def _is_point(dots):
-    "A chain that samples to one spot (a collapsed zero-size curve) is not structure."
     xs = [d[0] for d in dots]
     ys = [d[1] for d in dots]
     return max(xs) - min(xs) < POINT_EPS_PT and max(ys) - min(ys) < POINT_EPS_PT
 
 
 def build_chains(segs, cx, cy):
-    "The template's chains, centred like its dots; each tagged fill (all-hatch) or structural."
     roles = classify_fill(segs)
     chains = []
     for run in chains_of(segs):
@@ -349,7 +341,6 @@ def build_chains(segs, cx, cy):
 
 
 def chains_present(c, ink_index):
-    "True iff every structural chain of the match has ink present at the pose (no threshold)."
     page_dots, ink = ink_index["dots"], ink_index["ink"]
     ca, sa = math.cos(c["om"]), math.sin(c["om"])
     s = c["s"]
