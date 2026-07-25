@@ -677,7 +677,7 @@ def _footprint(cx, cy, om, s, tmpl, page_dots, grid, cell=None):
 
 
 def arbitrate(cands):
-    cands = sorted(cands, key=lambda c: (-len(c["expl"]), -c["grade"]))
+    cands = sorted(cands, key=lambda c: (-len(c["expl"]), -c["recall"], -c["grade"]))
     claimed = set()
     kept = []
     for c in cands:
