@@ -658,7 +658,6 @@ def _footprint(cx, cy, om, s, tmpl, page_dots, grid, cell=None):
     ca, sa = math.cos(-om), math.sin(-om)
     tdots = tmpl["dots"]
     tink = tmpl["ink"]
-    foot = set()
     expl = set()
     for gx in range(int((cx - R) // cell), int((cx + R) // cell) + 1):
         for gy in range(int((cy - R) // cell), int((cy + R) // cell) + 1):
@@ -669,11 +668,10 @@ def _footprint(cx, cy, om, s, tmpl, page_dots, grid, cell=None):
                 uy = (dx * sa + dy * ca) / s
                 if not (bx0 <= ux <= bx1 and by0 <= uy <= by1):
                     continue
-                foot.add(i)
                 j, _ = _nearest_ink(ux, uy, (d[2] - om) % math.pi, d[3], tdots, tink)
                 if j >= 0:
                     expl.add(i)
-    return foot, expl
+    return expl
 
 
 def arbitrate(cands):
@@ -946,7 +944,7 @@ def match(ink_index, tmpl, tick=None):
         grade = coverage / recall
         if grade < MIN_MATCHED_FIT_QUALITY:
             continue
-        foot, expl = _footprint(cx, cy, om, s, tmpl, page_dots, grid)
+        expl = _footprint(cx, cy, om, s, tmpl, page_dots, grid)
         cands.append(
             {
                 "cx": cx,
@@ -956,7 +954,6 @@ def match(ink_index, tmpl, tick=None):
                 "grade": grade,
                 "recall": recall,
                 "matched": matched,
-                "foot": foot,
                 "expl": expl,
                 "elems": tmpl["elems"],
             }
