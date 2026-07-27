@@ -18,6 +18,7 @@ SAGITTA_BUCKET_PT = 1.0
 POSE_QUORUM_FRACTION = 0.25
 DOT_SAMPLE_SPACING_PT = 0.5
 DOT_MATCH_RADIUS_PT = 1.25
+CROSS_STROKE_TOLERANCE_PT = 0.4
 TANGENT_PENALTY_PT_PER_RAD = 2.0
 COARSE_RECALL_TARGET = 0.92
 MIN_MATCHED_DOT_FRACTION = 0.60
@@ -669,7 +670,14 @@ def _footprint(cx, cy, om, s, tmpl, page_dots, grid, cell=None):
                 if not (bx0 <= ux <= bx1 and by0 <= uy <= by1):
                     continue
                 j, _ = _nearest_ink(ux, uy, (d[2] - om) % math.pi, d[3], tdots, tink)
-                if j >= 0:
+                if j < 0:
+                    continue
+                stroke = tdots[j]
+                sideways = abs(
+                    (stroke[1] - uy) * math.cos(stroke[2])
+                    - (stroke[0] - ux) * math.sin(stroke[2])
+                )
+                if sideways <= CROSS_STROKE_TOLERANCE_PT:
                     expl.add(i)
     return expl
 
