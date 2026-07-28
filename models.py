@@ -140,6 +140,7 @@ class Marker(Base):
     y: Mapped[int]
     w: Mapped[int]
     h: Mapped[int]
+    angle: Mapped[float] = mapped_column(default=0.0)
     score: Mapped[float | None] = mapped_column(nullable=True)
     source: Mapped[str] = mapped_column(default="manual")
     page: Mapped["Page"] = relationship(back_populates="markers")

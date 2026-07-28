@@ -844,6 +844,11 @@ class PDFViewer(QGraphicsView):
             pen.setWidth(3)
             pen.setCosmetic(True)
             item = QGraphicsRectItem(QRectF(marker.x, marker.y, marker.w, marker.h))
+            if marker.angle:
+                item.setTransformOriginPoint(
+                    marker.x + marker.w / 2, marker.y + marker.h / 2
+                )
+                item.setRotation(marker.angle)
             item.setPen(pen)
             item.setBrush(QBrush(Qt.BrushStyle.NoBrush))
             item.setOpacity(opacity)

@@ -1,5 +1,6 @@
 import os
 import json
+import math
 from collections import defaultdict, deque
 from datetime import datetime
 
@@ -1168,7 +1169,7 @@ class ApplyCount(Command):
                 session.delete(m)
         session.flush()
         self._added = []
-        for entry_id, x, y, w, h, score in self._results:
+        for entry_id, x, y, w, h, angle, score in self._results:
             marker = Marker(
                 legend_entry_id=entry_id,
                 page_id=self._page.id,
@@ -1176,6 +1177,7 @@ class ApplyCount(Command):
                 y=y,
                 w=w,
                 h=h,
+                angle=angle,
                 score=score,
                 source="auto",
             )
@@ -1330,8 +1332,9 @@ class CountSymbols(AsyncTask):
         results = []
         for cand in kept:
             entry_id = cand["entry_id"]
-            w = max(round(cand["sample_w"] * 1.1), 1)
-            h = max(round(cand["sample_h"] * 1.1), 1)
+            w = max(round(cand["sample_w"] * cand["s"] * 1.1), 1)
+            h = max(round(cand["sample_h"] * cand["s"] * 1.1), 1)
+            angle = math.degrees(cand["om"])
             x1 = round(cand["cx"] * scale - w / 2)
             y1 = round(cand["cy"] * scale - h / 2)
             if any(
@@ -1344,7 +1347,7 @@ class CountSymbols(AsyncTask):
                 )
             ):
                 continue
-            results.append((entry_id, x1, y1, w, h, cand["score"]))
+            results.append((entry_id, x1, y1, w, h, angle, cand["score"]))
         return results
 
     def apply(self, project, session, result):
