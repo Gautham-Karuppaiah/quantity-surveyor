@@ -14,19 +14,19 @@ Windows build in [releases](../../releases), or [run from source](#run-from-sour
 
 Box a symbol, and the rest of them on the page are found and marked.
 
-<video src="https://github.com/user-attachments/assets/5a2391fd-58d1-49d4-bbfc-c03d7d3b8787" controls width="960"></video>
+<video src="https://github.com/user-attachments/assets/edcd1625-86e5-45bc-9b80-c1aa7e204793" controls width="960"></video>
 
 ### Marking by hand
 
 Click to place a marker. Hotkeys switch the active legend entry.
 
-<video src="https://github.com/user-attachments/assets/6f30baab-b7c3-4c30-968d-1442e0b1d1d1" controls width="960"></video>
+<video src="https://github.com/user-attachments/assets/71683909-d6dc-40bd-a557-581be865bcc4" controls width="960"></video>
 
 ### Background removal
 
 Grey linework off, and back on.
 
-<video src="https://github.com/user-attachments/assets/208248e6-3ce1-4536-8c84-139e3412f4fc" controls width="960"></video>
+<video src="https://github.com/user-attachments/assets/15ed4553-2bf3-4217-a6dc-fc525e798691" controls width="960"></video>
 
 ### Export
 
@@ -62,6 +62,9 @@ Windows: grab `QSAutomation.exe` from [releases](../../releases). Single file, n
 ## Run from source
 
 Python 3.13.
+
+
+
 
 ```bash
 python -m venv venv
