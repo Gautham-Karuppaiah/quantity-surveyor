@@ -1,6 +1,7 @@
 import os
 import math
 import signal
+import sqlite3
 import sys
 import time
 from collections import deque
@@ -89,6 +90,7 @@ from models import (
     ProjectState,
     _make_engine,
     _init_project_state,
+    _upgrade_project,
 )
 from imaging import (
     qpixmap_to_bgr,
@@ -127,6 +129,7 @@ from tasks import (
     AssignBoxToGroup,
     DeleteSection,
     TaskWorker,
+    error_text,
     CountSymbols,
     _box_assignment,
     _section_counts,
@@ -322,9 +325,10 @@ def start_draw_section(controller, parent):
             [rect.left(), rect.bottom()],
         ]
         cmd = AddSectionBox(page, points)
-        controller.dispatch(cmd)
+        added = controller.dispatch(cmd)
         controller.set_tool(None)
-        edit_section(controller, cmd.section, parent)
+        if added:
+            edit_section(controller, cmd.section, parent)
 
     controller.set_tool(RectGesture(on_complete=on_complete), name="draw_section")
 
@@ -451,6 +455,7 @@ def start_add_legend_entry(controller, parent):
 class AppController(QObject):
     task_started = pyqtSignal(str)
     task_finished = pyqtSignal()
+    task_failed = pyqtSignal(str, str)
     tool_changed = pyqtSignal(object)
 
     def __init__(self, project: Project, session: Session | None = None):
@@ -488,42 +493,92 @@ class AppController(QObject):
         self._active_tool_name = name
         self.tool_changed.emit(name)
 
-    def dispatch(self, task: Task):
-        if hasattr(task, "pre_notify"):
-            task.pre_notify(self._project)
-        if isinstance(task, Command):
-            page = self._project.active_page
+    def _run(self, step, failure: str):
+        project = self._project
+        page = project.active_page
+        drawing = project.active_drawing
+        entry = project.active_legend_entry
+        loaded = list(self._session.identity_map.values())
+        try:
+            result = step()
+            self._session.commit()
+            return True, result
+        except Exception as e:
+            self._recover(page, drawing, entry)
+            self.task_failed.emit(failure, error_text(e))
+            return False, None
+        finally:
+            loaded.clear()
+
+    def _recover(self, page, drawing, entry):
+        project, session = self._project, self._session
+        session.rollback()
+        session.expire_all()
+        project.drawings[:] = session.scalars(select(Drawing))
+        project.legend_entries[:] = session.scalars(select(LegendEntry))
+        project.sections[:] = session.scalars(select(Section))
+        project.notify_legend_reset()
+        project.active_legend_entry = entry if entry in project.legend_entries else None
+        if drawing not in project.drawings:
+            drawing = None
+        if project.active_drawing is not drawing:
+            project.active_drawing = drawing
+        if page is not None and page not in session:
+            page = None
+        if project.active_page is not page:
+            project.active_page = page
+        project.notify_drawings_changed()
+        project.notify_markers_changed()
+        project.notify_zones_changed()
+        project.notify_sections_changed()
+
+    def dispatch(self, task: Task) -> bool:
+        page = self._project.active_page
+
+        def step():
+            if hasattr(task, "pre_notify"):
+                task.pre_notify(self._project)
             task.execute(self._project, self._session)
-            if page:
-                page.undo_stack.append(task)
-                page.redo_stack.clear()
-        else:
-            task.execute(self._project, self._session)
-        self._session.commit()
+
+        ok, _ = self._run(step, task.failure)
+        if not ok:
+            return False
+        if isinstance(task, Command) and page:
+            page.undo_stack.append(task)
+            page.redo_stack.clear()
         if hasattr(task, "notify"):
             task.notify(self._project)
+        return True
 
     def dispatch_async(self, task, label):
         if self._thread is not None:
             return
-        self._session.commit()
-        payload = task.prepare(self._project, self._session)
+        failure = f"{label.rstrip('…')} failed."
+        ok, payload = self._run(
+            lambda: task.prepare(self._project, self._session), failure
+        )
+        if not ok:
+            return
         worker = TaskWorker(task, payload, self._engine)
         thread = QThread()
         worker.moveToThread(thread)
         thread.started.connect(worker.run)
         worker.finished.connect(thread.quit)
         thread.finished.connect(thread.deleteLater)
-        thread.finished.connect(lambda: self._on_async_done(task, worker))
+        thread.finished.connect(lambda: self._on_async_done(task, worker, failure))
         self._thread = thread
         self._worker = worker
         self.task_started.emit(label)
         thread.start()
 
-    def _on_async_done(self, task, worker):
-        if worker.ok:
-            follow_up = task.apply(self._project, self._session, worker.result)
-            self._session.commit()
+    def _on_async_done(self, task, worker, failure):
+        if worker.error is not None:
+            self.task_failed.emit(failure, worker.error)
+        else:
+            _, follow_up = self._run(
+                lambda: task.apply(self._project, self._session, worker.result),
+                failure,
+            )
             if isinstance(follow_up, Command):
                 self.dispatch(follow_up)
         worker.deleteLater()
@@ -539,9 +594,13 @@ class AppController(QObject):
         page = self._project.active_page
         if page and page.undo_stack:
             cmd = page.undo_stack.pop()
-            cmd.undo(self._project, self._session)
+            ok, _ = self._run(
+                lambda: cmd.undo(self._project, self._session),
+                "That step couldn't be undone, so it was skipped.",
+            )
+            if not ok:
+                return
             page.redo_stack.append(cmd)
-            self._session.commit()
             if hasattr(cmd, "undo_notify"):
                 cmd.undo_notify(self._project)
             else:
@@ -551,9 +610,13 @@ class AppController(QObject):
         page = self._project.active_page
         if page and page.redo_stack:
             cmd = page.redo_stack.pop()
-            cmd.execute(self._project, self._session)
+            ok, _ = self._run(
+                lambda: cmd.execute(self._project, self._session),
+                "That step couldn't be redone, so it was skipped.",
+            )
+            if not ok:
+                return
             page.undo_stack.append(cmd)
-            self._session.commit()
             cmd.notify(self._project)
 
     def cancel_tool(self):
@@ -1255,6 +1318,7 @@ class LegendModel(QAbstractItemModel):
         super().__init__()
         self._project = project
         self._soloed: set[int] = set()
+        self._removing = False
         project.legend_reset.connect(self._on_reset)
         project.legend_entry_inserted.connect(self._on_entry_inserted)
         project.legend_entry_about_to_be_removed.connect(
@@ -1286,6 +1350,9 @@ class LegendModel(QAbstractItemModel):
         self.focus_changed.emit()
 
     def _on_reset(self):
+        if self._removing:
+            self._removing = False
+            self.endRemoveRows()
         self.beginResetModel()
         self._soloed.clear()
         self.endResetModel()
@@ -1299,9 +1366,11 @@ class LegendModel(QAbstractItemModel):
         entry = self._project.legend_entries[row]
         self._removed_solo = entry.id in self._soloed
         self._soloed.discard(entry.id)
+        self._removing = True
         self.beginRemoveRows(QModelIndex(), row, row)
 
     def _on_entry_removed(self):
+        self._removing = False
         self.endRemoveRows()
         if getattr(self, "_removed_solo", False):
             self.focus_changed.emit()
@@ -1314,9 +1383,11 @@ class LegendModel(QAbstractItemModel):
 
     def _on_sample_about_to_be_removed(self, entry, row):
         parent = self.index(self._project.legend_entries.index(entry), 0)
+        self._removing = True
         self.beginRemoveRows(parent, row, row)
 
     def _on_sample_removed(self):
+        self._removing = False
         self.endRemoveRows()
 
     def _on_entry_renamed(self, entry):
@@ -2031,6 +2102,11 @@ class LandingWindow(QMainWindow):
         )
         if not path:
             return
+        try:
+            _upgrade_project(path)
+        except (sqlite3.Error, OSError) as e:
+            QMessageBox.critical(self, "Open Failed", f"Could not open {path}: {e}")
+            return
         engine = _make_engine(path)
         Base.metadata.create_all(engine)
         _init_project_state(engine)
@@ -2215,6 +2291,9 @@ class MainWindow(QMainWindow):
         self._switcher = LegendSwitcher(controller)
         controller.task_started.connect(self._on_task_started)
         controller.task_finished.connect(self._on_task_finished)
+        controller.task_failed.connect(
+            self._on_task_failed, Qt.ConnectionType.QueuedConnection
+        )
 
         self._import_queue: deque[str] = deque()
         controller.task_finished.connect(self._drain_import_queue)
@@ -2325,9 +2404,14 @@ class MainWindow(QMainWindow):
             )
 
     def _on_bg_ready(self):
-        if self._pending_bg:
-            self._pending_bg = False
+        if not self._pending_bg:
+            return
+        self._pending_bg = False
+        page = self._project.active_page
+        if page is not None and page.drawing.pdf_nobg_data is not None:
             self.viewer.set_bg(True)
+        else:
+            self._bg_checkbox.setChecked(False)
 
     def _update_marker_preview(self, *args):
         name = self._controller.active_tool_name
@@ -2385,6 +2469,9 @@ class MainWindow(QMainWindow):
             self._busy_close_timer.start(remaining)
         else:
             self._close_busy()
+
+    def _on_task_failed(self, message: str, detail: str):
+        QMessageBox.critical(self, "Something Went Wrong", f"{message}\n\n{detail}")
 
     def _close_busy(self):
         self._busy_poll.stop()
@@ -2491,8 +2578,8 @@ class MainWindow(QMainWindow):
             return
         if not path.endswith(".xlsx"):
             path += ".xlsx"
-        self._controller.dispatch(ExportProject(path))
-        QDesktopServices.openUrl(QUrl.fromLocalFile(path))
+        if self._controller.dispatch(ExportProject(path)):
+            QDesktopServices.openUrl(QUrl.fromLocalFile(path))
 
     def _import_drawing(self):
         paths, _ = QFileDialog.getOpenFileNames(
@@ -2508,21 +2595,9 @@ class MainWindow(QMainWindow):
         if not self._import_queue:
             return
         path = self._import_queue.popleft()
-        try:
-            self._controller.dispatch_async(
-                ImportDrawing(path),
-                f"Importing {os.path.basename(path)}…",
-            )
-        except MemoryError:
-            QMessageBox.critical(
-                self,
-                "Import Failed",
-                f"Not enough memory to import {os.path.basename(path)}.",
-            )
-            self._drain_import_queue()
-        except OSError as e:
-            QMessageBox.critical(self, "Import Failed", f"Disk error: {e}")
-            self._drain_import_queue()
+        self._controller.dispatch_async(
+            ImportDrawing(path), f"Importing {os.path.basename(path)}…"
+        )
 
 
 if __name__ == "__main__":

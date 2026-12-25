@@ -1,4 +1,6 @@
 import json
+import os
+import sqlite3
 from collections import deque
 from datetime import datetime
 
@@ -205,6 +207,36 @@ class Section(Base):
     @points.setter
     def points(self, value: list):
         self.geometry = json.dumps(value)
+
+
+ADDED_COLUMNS = (
+    ("pages", "preview_nobg_data", "BLOB"),
+    ("markers", "angle", "FLOAT NOT NULL DEFAULT 0.0"),
+)
+
+
+def _upgrade_project(path: str):
+    con = sqlite3.connect(path)
+    try:
+        missing = []
+        for table, column, ddl in ADDED_COLUMNS:
+            have = {row[1] for row in con.execute(f"PRAGMA table_info({table})")}
+            if have and column not in have:
+                missing.append((table, column, ddl))
+        if not missing:
+            return
+        stamp = datetime.now().strftime("%Y-%m-%d %H%M%S")
+        backup = sqlite3.connect(f"{os.path.splitext(path)[0]} backup {stamp}.qsproj")
+        try:
+            con.backup(backup)
+        finally:
+            backup.close()
+        con.execute("BEGIN")
+        for table, column, ddl in missing:
+            con.execute(f"ALTER TABLE {table} ADD COLUMN {column} {ddl}")
+        con.commit()
+    finally:
+        con.close()
 
 
 def _make_engine(path: str):

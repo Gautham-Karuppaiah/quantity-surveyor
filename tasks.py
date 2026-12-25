@@ -52,47 +52,47 @@ def _centroid(points) -> tuple:
     return (float(pts[:, 0].mean()), float(pts[:, 1].mean()))
 
 
+def _contour(region):
+    return np.array(region.points, dtype=np.float32).reshape(-1, 1, 2)
+
+
+def _region_at(regions, point):
+    for region, contour in regions:
+        if cv2.pointPolygonTest(contour, point, False) >= 0:
+            return region
+    return None
+
+
 def _section_groups(page) -> list:
-    sections = [s for s in page.sections if s.is_box]
-    contours = {
-        s.id: np.array(s.points, dtype=np.float32).reshape(-1, 1, 2) for s in sections
-    }
-    groups = [(s, []) for s in sections]
+    sections = [(s, _contour(s)) for s in page.sections if s.is_box]
+    zones_of = {s.id: [] for s, _ in sections}
     for zone in page.zones:
-        point = _centroid(zone.points)
-        for section, zones in groups:
-            if cv2.pointPolygonTest(contours[section.id], point, False) >= 0:
-                zones.append(zone)
-                break
-    return groups
+        section = _region_at(sections, _centroid(zone.points))
+        if section is not None:
+            zones_of[section.id].append(zone)
+    return [(s, zones_of[s.id]) for s, _ in sections]
+
+
+def _place_markers(page):
+    if not page.markers:
+        return
+    groups = _section_groups(page)
+    sections = [(s, _contour(s)) for s, _ in groups]
+    zones_of = {s.id: [(z, _contour(z)) for z in zones] for s, zones in groups}
+    for marker in page.markers:
+        point = (marker.x + marker.w / 2, marker.y + marker.h / 2)
+        section = _region_at(sections, point)
+        zone = _region_at(zones_of[section.id], point) if section is not None else None
+        yield marker, section, zone
 
 
 def _section_counts(page) -> dict:
-    sections = [s for s in page.sections if s.is_box]
-    if not sections or not page.markers:
-        return {}
-    sec_contours = {
-        s.id: np.array(s.points, dtype=np.float32).reshape(-1, 1, 2) for s in sections
-    }
-    zone_contours = {
-        z.id: np.array(z.points, dtype=np.float32).reshape(-1, 1, 2) for z in page.zones
-    }
     counts = {}
-    for marker in page.markers:
-        point = (marker.x + marker.w / 2, marker.y + marker.h / 2)
-        section = None
-        for s in sections:
-            if cv2.pointPolygonTest(sec_contours[s.id], point, False) >= 0:
-                section = s
-                break
+    for marker, section, zone in _place_markers(page):
         if section is None:
             continue
-        kind, region_id = "section", section.id
-        for zone in page.zones:
-            if cv2.pointPolygonTest(zone_contours[zone.id], point, False) >= 0:
-                kind, region_id = "zone", zone.id
-                break
-        key = (kind, region_id, marker.legend_entry_id)
+        kind, region = ("zone", zone) if zone is not None else ("section", section)
+        key = (kind, region.id, marker.legend_entry_id)
         counts[key] = counts.get(key, 0) + 1
     return counts
 
@@ -107,18 +107,7 @@ def _box_assignment(box) -> tuple:
 
 
 def _untracked_count(page) -> int:
-    if not page.markers:
-        return 0
-    boxes = [s for s in page.sections if s.is_box]
-    if not boxes:
-        return len(page.markers)
-    contours = [np.array(s.points, dtype=np.float32).reshape(-1, 1, 2) for s in boxes]
-    n = 0
-    for marker in page.markers:
-        point = (marker.x + marker.w / 2, marker.y + marker.h / 2)
-        if not any(cv2.pointPolygonTest(c, point, False) >= 0 for c in contours):
-            n += 1
-    return n
+    return sum(section is None for _, section, _ in _place_markers(page))
 
 
 def load_page_data(page: Page, session: Session) -> None:
@@ -168,6 +157,8 @@ def extract_legend_data(bgr: np.ndarray):
 
 
 class Task:
+    failure = "That didn't work, so nothing was changed."
+
     def execute(self, project, session):
         raise NotImplementedError
 
@@ -613,6 +604,8 @@ class RemoveBackground(AsyncTask):
 
 
 class ExportProject(Task):
+    failure = "Export failed. If the file is open in Excel, close it and try again."
+
     def __init__(self, output_path: str):
         self._output_path = output_path
 
@@ -635,11 +628,7 @@ class ExportProject(Task):
         for box in boxes:
             if box.page is None:
                 continue
-            building, floor = _box_assignment(box)
-            if not building:
-                building = "Unassigned"
-            key = (building, floor)
-            floor_data = floor_acc.get(key)
+            floor_data = floor_acc.get(box.parent_id)
             if floor_data is None:
                 floor_data = {
                     "zones": {},
@@ -648,7 +637,7 @@ class ExportProject(Task):
                     "unzoned_any": False,
                     "has_zones": False,
                 }
-                floor_acc[key] = floor_data
+                floor_acc[box.parent_id] = floor_data
             counts, groups = _page_data(box.page)
             zones = groups.get(box.id, [])
             for zone in zones:
@@ -671,13 +660,13 @@ class ExportProject(Task):
                 floor_data["unzoned"][entry_id] += count
 
         floor_rows: dict = defaultdict(list)
-        for (building, floor), floor_data in floor_acc.items():
+        for group_id, floor_data in floor_acc.items():
             for zone_name in floor_data["zone_order"]:
-                floor_rows[(building, floor)].append(
+                floor_rows[group_id].append(
                     (zone_name, dict(floor_data["zones"][zone_name]))
                 )
             if not floor_data["has_zones"] or floor_data["unzoned_any"]:
-                floor_rows[(building, floor)].append(
+                floor_rows[group_id].append(
                     (
                         "(unzoned)" if floor_data["has_zones"] else "",
                         dict(floor_data["unzoned"]),
@@ -694,25 +683,15 @@ class ExportProject(Task):
             s for s in sections if s.parent_id is None and s.geometry is None
         ]:
             floors = []
-            if (building_group.name, "") in floor_rows:
-                floors.append(("", floor_rows[(building_group.name, "")]))
+            if building_group.id in floor_rows:
+                floors.append(("", floor_rows[building_group.id]))
             for floor_group in _child_groups(building_group.id):
-                if (building_group.name, floor_group.name) in floor_rows:
-                    floors.append(
-                        (
-                            floor_group.name,
-                            floor_rows[(building_group.name, floor_group.name)],
-                        )
-                    )
+                if floor_group.id in floor_rows:
+                    floors.append((floor_group.name, floor_rows[floor_group.id]))
             if floors:
                 building_order.append((building_group.name, floors))
-        unassigned = [
-            (floor, rows)
-            for (building, floor), rows in floor_rows.items()
-            if building == "Unassigned"
-        ]
-        if unassigned:
-            building_order.append(("Unassigned", unassigned))
+        if None in floor_rows:
+            building_order.append(("Unassigned", [("", floor_rows[None])]))
 
         workbook = xlsxwriter.Workbook(self._output_path)
         ws = workbook.add_worksheet("Counts")
@@ -1125,9 +1104,12 @@ class AssignBoxToGroup(Command):
         project.notify_sections_changed()
 
 
+def error_text(e: Exception) -> str:
+    return (str(e).strip() or type(e).__name__).splitlines()[0]
+
+
 class TaskWorker(QObject):
     finished = pyqtSignal()
-    error = pyqtSignal(str)
 
     def __init__(self, task, payload, engine):
         super().__init__()
@@ -1136,14 +1118,13 @@ class TaskWorker(QObject):
         self._engine = engine
         self.state = ProgressState()
         self.result = None
-        self.ok = False
+        self.error: str | None = None
 
     def run(self):
         try:
             self.result = self._task.run(self._payload, self._engine, self.state)
-            self.ok = True
         except Exception as e:
-            self.error.emit(str(e))
+            self.error = error_text(e)
         finally:
             self.finished.emit()
 
